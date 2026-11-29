@@ -1,11 +1,22 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ts } from "ts-morph";
 import {
-	COMPLIANCE_INLINE_ALLOW_MARKER,
+	COMPLIANCE_BANNED_WORDS,
 	scanTextForComplianceViolations,
 	type ComplianceTermCategory,
 } from "../services/chat/src/ai/compliance/compliance-lexicon";
+
+/**
+ * 行内源码注释豁免标记（仅存在于静态门禁脚本侧，结构性杜绝运行时词库引用）。
+ * 强制语法：`compliance-allow: <封杀词1[,封杀词2]> | <人工复核理由（≥4字符）>`
+ */
+export const COMPLIANCE_INLINE_ALLOW_MARKER = "compliance-allow" as const;
+
+const MIN_EXEMPT_REASON_LENGTH = 4;
+const BANNED_WORD_SET = new Set(COMPLIANCE_BANNED_WORDS);
+const ALLOW_DIRECTIVE_RE = /compliance-allow\s*:\s*([^|\r\n]+?)\s*\|\s*([^\r\n]+?)\s*$/;
 
 export interface ComplianceCopyViolation {
 	readonly file: string;
@@ -17,15 +28,35 @@ export interface ComplianceCopyViolation {
 	readonly snippet: string;
 }
 
+export interface ComplianceExemption {
+	readonly file: string;
+	readonly line: number;
+	readonly terms: readonly string[];
+	readonly reason: string;
+}
+
 export interface ComplianceScanSummary {
 	readonly filesScanned: number;
+	readonly missingPaths: readonly string[];
 	readonly violations: ComplianceCopyViolation[];
+	readonly exemptions: readonly ComplianceExemption[];
 }
 
 export interface ComplianceCliOptions {
 	readonly paths?: string[];
 	readonly stdin: boolean;
 	readonly stdinFilename: string;
+	readonly argError?: string;
+}
+
+interface CommentSpan {
+	readonly pos: number;
+	readonly end: number;
+	readonly text: string;
+	/** 1-based */
+	readonly startLine: number;
+	/** 1-based */
+	readonly endLine: number;
 }
 
 export const DEFAULT_SCAN_DIRS: readonly string[] = [
@@ -53,262 +84,132 @@ const EXCLUDED_REL_FILES = new Set([
 const SOURCE_EXT_RE = /\.(ts|tsx)$/i;
 const TEST_FILE_RE = /\.(spec|test)\.(ts|tsx)$/i;
 
-type LexerMode =
-	| { kind: "code" }
-	| { kind: "string"; quote: "'" | '"' }
-	| { kind: "template" }
-	| { kind: "regex"; inCharClass: boolean }
-	| { kind: "line_comment" }
-	| { kind: "block_comment" };
-
-const REGEX_PRECEDING_TOKENS = new Set([
-	"",
-	"(",
-	"[",
-	"{",
-	",",
-	";",
-	":",
-	"?",
-	"=",
-	"=>",
-	"!",
-	"&",
-	"|",
-	"^",
-	"~",
-	"+",
-	"-",
-	"*",
-	"/",
-	"%",
-	"return",
-	"throw",
-	"case",
-	"default",
-	"delete",
-	"void",
-	"typeof",
-	"await",
-	"yield",
-	"in",
-	"instanceof",
-	"new",
-	"else",
-	"do",
-	"export",
-	"of",
-]);
-
-function isIdentStart(ch: string): boolean {
-	return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
-}
-
-function isIdentPart(ch: string): boolean {
-	return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+function resolveScriptKind(relPath: string): ts.ScriptKind {
+	return relPath.toLowerCase().endsWith(".tsx")
+		? ts.ScriptKind.TSX
+		: ts.ScriptKind.TS;
 }
 
 /**
- * 字符级状态机剥离 // 与 /* *\/ 注释（覆盖 JSDoc 与 JSX {/* *\/}），
- * 完整识别字符串、模板字面量（含 ${...} 嵌套）与 JS/TS 正则字面量（含字符集 [...] 与转义），
- * 将注释字符替换为等长空格并保留换行符，避免正则误伤 "https://..." 或 /\/\//。
+ * 基于 TypeScript 编译器 AST + trivia API 精确提取全部注释区间（//、/* *\/、JSDoc、JSX {/* *\/}）。
+ * 由真实语法分析器区分正则字面量、JSX 文本（含 http://...）、模板插值与注释，消除手工词法器失步。
  */
-export function stripCommentsPreservingPositions(source: string): string {
-	const out: string[] = [];
-	const stack: LexerMode[] = [{ kind: "code" }];
-	const templateBraceDepths: number[] = [];
-	let currentBraceDepth = 0;
-	let lastToken = "";
+export function extractCommentSpans(
+	source: string,
+	relPath = "sample.tsx",
+): CommentSpan[] {
+	const sf = ts.createSourceFile(
+		relPath,
+		source,
+		ts.ScriptTarget.Latest,
+		false,
+		resolveScriptKind(relPath),
+	);
+	const byPos = new Map<number, CommentSpan>();
 
-	let i = 0;
-	while (i < source.length) {
-		const ch = source[i];
-		const next = i + 1 < source.length ? source[i + 1] : "";
-		const mode = stack[stack.length - 1];
+	const recordRanges = (ranges: readonly ts.CommentRange[] | undefined): void => {
+		if (!ranges) return;
+		for (const range of ranges) {
+			if (byPos.has(range.pos)) continue;
+			const startLine = sf.getLineAndCharacterOfPosition(range.pos).line + 1;
+			const endPos = Math.max(range.pos, range.end - 1);
+			const endLine = sf.getLineAndCharacterOfPosition(endPos).line + 1;
+			byPos.set(range.pos, {
+				pos: range.pos,
+				end: range.end,
+				text: source.slice(range.pos, range.end),
+				startLine,
+				endLine,
+			});
+		}
+	};
 
-		if (mode.kind === "line_comment") {
-			if (ch === "\n") {
-				out.push("\n");
-				stack.pop();
+	const visit = (node: ts.Node): void => {
+		recordRanges(ts.getLeadingCommentRanges(source, node.pos));
+		recordRanges(ts.getTrailingCommentRanges(source, node.end));
+		const children = node.getChildren(sf);
+		for (const child of children) {
+			visit(child);
+		}
+	};
+
+	visit(sf);
+	return [...byPos.values()].sort((a, b) => a.pos - b.pos);
+}
+
+/**
+ * 将真实注释区间中的非换行字符替换为等长空格，保留原行列号供精准定位。
+ */
+export function stripCommentsPreservingPositions(
+	source: string,
+	relPath = "sample.tsx",
+): string {
+	return stripCommentsFromSpans(source, extractCommentSpans(source, relPath));
+}
+
+function stripLineCommentDelimiters(commentLine: string): string {
+	return commentLine
+		.replace(/^\s*\/\//, "")
+		.replace(/^\s*\/\*/, "")
+		.replace(/\*\/\s*$/, "")
+		.replace(/^\s*\*\s?/, "")
+		.trim();
+}
+
+function collectLineExemptions(
+	spans: readonly CommentSpan[],
+	file: string,
+): Map<number, ComplianceExemption> {
+	const byLine = new Map<number, ComplianceExemption>();
+
+	for (const span of spans) {
+		if (!span.text.includes(COMPLIANCE_INLINE_ALLOW_MARKER)) {
+			continue;
+		}
+		const lines = span.text.split(/\r?\n/);
+		for (let offset = 0; offset < lines.length; offset++) {
+			const rawCommentLine = lines[offset] ?? "";
+			if (!rawCommentLine.includes(COMPLIANCE_INLINE_ALLOW_MARKER)) {
+				continue;
+			}
+			const cleaned = stripLineCommentDelimiters(rawCommentLine);
+			const match = ALLOW_DIRECTIVE_RE.exec(cleaned);
+			if (!match) {
+				continue;
+			}
+			const terms = [
+				...new Set(
+					match[1]
+						.split(/[,，]/)
+						.map((item) => item.trim())
+						.filter((item) => BANNED_WORD_SET.has(item)),
+				),
+			];
+			const reason = match[2].trim();
+			if (terms.length === 0 || reason.length < MIN_EXEMPT_REASON_LENGTH) {
+				continue;
+			}
+			const lineNum = span.startLine + offset;
+			const prev = byLine.get(lineNum);
+			if (prev) {
+				byLine.set(lineNum, {
+					file,
+					line: lineNum,
+					terms: [...new Set([...prev.terms, ...terms])],
+					reason: `${prev.reason}; ${reason}`,
+				});
 			} else {
-				out.push(" ");
-			}
-			i++;
-			continue;
-		}
-
-		if (mode.kind === "block_comment") {
-			if (ch === "*" && next === "/") {
-				out.push("  ");
-				stack.pop();
-				i += 2;
-			} else {
-				out.push(ch === "\n" ? "\n" : " ");
-				i++;
-			}
-			continue;
-		}
-
-		if (mode.kind === "string") {
-			out.push(ch);
-			if (ch === "\\") {
-				if (i + 1 < source.length) {
-					out.push(source[i + 1]);
-					i += 2;
-					continue;
-				}
-			} else if (ch === mode.quote || ch === "\n") {
-				stack.pop();
-				lastToken = "LITERAL";
-			}
-			i++;
-			continue;
-		}
-
-		if (mode.kind === "regex") {
-			out.push(ch);
-			if (ch === "\\") {
-				if (i + 1 < source.length) {
-					out.push(source[i + 1]);
-					i += 2;
-					continue;
-				}
-			} else if (ch === "[") {
-				mode.inCharClass = true;
-			} else if (ch === "]" && mode.inCharClass) {
-				mode.inCharClass = false;
-			} else if ((ch === "/" && !mode.inCharClass) || ch === "\n") {
-				stack.pop();
-				lastToken = "LITERAL";
-			}
-			i++;
-			continue;
-		}
-
-		if (mode.kind === "template") {
-			if (ch === "\\") {
-				out.push(ch);
-				if (i + 1 < source.length) {
-					out.push(source[i + 1]);
-					i += 2;
-					continue;
-				}
-			} else if (ch === "`") {
-				out.push(ch);
-				stack.pop();
-				lastToken = "LITERAL";
-				i++;
-				continue;
-			} else if (ch === "$" && next === "{") {
-				out.push("${");
-				templateBraceDepths.push(currentBraceDepth);
-				currentBraceDepth++;
-				stack.push({ kind: "code" });
-				lastToken = "{";
-				i += 2;
-				continue;
-			}
-			out.push(ch);
-			i++;
-			continue;
-		}
-
-		// mode.kind === "code"
-		if (ch === "/" && next === "/") {
-			out.push("  ");
-			stack.push({ kind: "line_comment" });
-			i += 2;
-			continue;
-		}
-		if (ch === "/" && next === "*") {
-			out.push("  ");
-			stack.push({ kind: "block_comment" });
-			i += 2;
-			continue;
-		}
-		if (ch === "/") {
-			const isJsxTagSlash = next === ">" || lastToken === "<";
-			if (!isJsxTagSlash && REGEX_PRECEDING_TOKENS.has(lastToken)) {
-				out.push(ch);
-				stack.push({ kind: "regex", inCharClass: false });
-				i++;
-				continue;
-			}
-			out.push(ch);
-			lastToken = "/";
-			i++;
-			continue;
-		}
-		if (ch === "'" || ch === '"') {
-			out.push(ch);
-			stack.push({ kind: "string", quote: ch });
-			i++;
-			continue;
-		}
-		if (ch === "`") {
-			out.push(ch);
-			stack.push({ kind: "template" });
-			i++;
-			continue;
-		}
-		if (ch === "=" && next === ">") {
-			out.push("=>");
-			lastToken = "=>";
-			i += 2;
-			continue;
-		}
-		if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
-			out.push(ch, next);
-			lastToken = ch + next;
-			i += 2;
-			continue;
-		}
-		if (isIdentStart(ch)) {
-			let end = i + 1;
-			while (end < source.length && isIdentPart(source[end])) {
-				end++;
-			}
-			const ident = source.slice(i, end);
-			out.push(ident);
-			lastToken = ident;
-			i = end;
-			continue;
-		}
-		if (ch >= "0" && ch <= "9") {
-			let end = i + 1;
-			while (end < source.length && (isIdentPart(source[end]) || source[end] === ".")) {
-				end++;
-			}
-			out.push(source.slice(i, end));
-			lastToken = "NUMBER";
-			i = end;
-			continue;
-		}
-		if (ch === "{") {
-			currentBraceDepth++;
-		} else if (ch === "}") {
-			currentBraceDepth = Math.max(0, currentBraceDepth - 1);
-			if (
-				templateBraceDepths.length > 0 &&
-				currentBraceDepth === templateBraceDepths[templateBraceDepths.length - 1]
-			) {
-				templateBraceDepths.pop();
-				stack.pop();
-				out.push(ch);
-				lastToken = "}";
-				i++;
-				continue;
+				byLine.set(lineNum, {
+					file,
+					line: lineNum,
+					terms,
+					reason,
+				});
 			}
 		}
-
-		if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
-			lastToken = ch;
-		}
-		out.push(ch);
-		i++;
 	}
 
-	return out.join("");
+	return byLine;
 }
 
 function isIncludedSourceFile(relPath: string): boolean {
@@ -322,36 +223,48 @@ function isIncludedSourceFile(relPath: string): boolean {
 	return true;
 }
 
-export function scanSourceText(
+export function scanSourceDetailed(
 	content: string,
 	relPath: string,
-): ComplianceCopyViolation[] {
+): {
+	readonly violations: ComplianceCopyViolation[];
+	readonly exemptions: ComplianceExemption[];
+} {
 	const normalizedPath = relPath.replace(/\\/g, "/");
 	if (!isIncludedSourceFile(normalizedPath)) {
-		return [];
+		return { violations: [], exemptions: [] };
 	}
 
+	const commentSpans = extractCommentSpans(content, normalizedPath);
+	const strippedSource = stripCommentsFromSpans(content, commentSpans);
 	const rawLines = content.split(/\r?\n/);
-	const strippedLines = stripCommentsPreservingPositions(content).split(/\r?\n/);
+	const strippedLines = strippedSource.split(/\r?\n/);
+	const exemptionsByLine = collectLineExemptions(commentSpans, normalizedPath);
+
 	const violations: ComplianceCopyViolation[] = [];
+	const usedExemptions: ComplianceExemption[] = [];
 
 	for (let i = 0; i < strippedLines.length; i++) {
+		const lineNumber = i + 1;
 		const rawLine = rawLines[i] ?? "";
 		const codeLine = strippedLines[i] ?? "";
-
-		// 仅当 compliance-allow 出现在本行注释中（被剥离部分）时放行，防止字符串字面量伪造豁免
-		if (
-			rawLine.includes(COMPLIANCE_INLINE_ALLOW_MARKER) &&
-			!codeLine.includes(COMPLIANCE_INLINE_ALLOW_MARKER)
-		) {
+		const matches = scanTextForComplianceViolations(codeLine);
+		if (matches.length === 0) {
 			continue;
 		}
 
-		const matches = scanTextForComplianceViolations(codeLine);
+		const lineExemption = exemptionsByLine.get(lineNumber);
+		const exemptedTerms = new Set(lineExemption?.terms ?? []);
+		const matchedExemptTerms = new Set<string>();
+
 		for (const match of matches) {
+			if (exemptedTerms.has(match.term)) {
+				matchedExemptTerms.add(match.term);
+				continue;
+			}
 			violations.push({
 				file: normalizedPath,
-				line: i + 1,
+				line: lineNumber,
 				column: match.column,
 				term: match.term,
 				category: match.category,
@@ -359,9 +272,45 @@ export function scanSourceText(
 				snippet: rawLine.trim().slice(0, 120),
 			});
 		}
+
+		if (lineExemption && matchedExemptTerms.size > 0) {
+			usedExemptions.push({
+				file: normalizedPath,
+				line: lineNumber,
+				terms: lineExemption.terms.filter((t) => matchedExemptTerms.has(t)),
+				reason: lineExemption.reason,
+			});
+		}
 	}
 
-	return violations;
+	return { violations, exemptions: usedExemptions };
+}
+
+function stripCommentsFromSpans(
+	source: string,
+	spans: readonly CommentSpan[],
+): string {
+	if (spans.length === 0) return source;
+	const parts: string[] = [];
+	let cursor = 0;
+	for (const span of spans) {
+		if (span.pos < cursor) continue;
+		if (span.pos > cursor) parts.push(source.slice(cursor, span.pos));
+		for (let i = span.pos; i < span.end; i++) {
+			const ch = source[i];
+			parts.push(ch === "\n" || ch === "\r" ? ch : " ");
+		}
+		cursor = span.end;
+	}
+	if (cursor < source.length) parts.push(source.slice(cursor));
+	return parts.join("");
+}
+
+export function scanSourceText(
+	content: string,
+	relPath: string,
+): ComplianceCopyViolation[] {
+	return scanSourceDetailed(content, relPath).violations;
 }
 
 function walkSourceFiles(
@@ -369,9 +318,6 @@ function walkSourceFiles(
 	repoRoot: string,
 	acc: string[],
 ): void {
-	if (!existsSync(absPath)) {
-		return;
-	}
 	const st = statSync(absPath);
 	if (st.isFile()) {
 		const relPath = relative(repoRoot, absPath).replace(/\\/g, "/");
@@ -399,22 +345,33 @@ export function scanPaths(
 	targetDirs: readonly string[] = DEFAULT_SCAN_DIRS,
 ): ComplianceScanSummary {
 	const files: string[] = [];
+	const missingPaths: string[] = [];
 	for (const relTarget of targetDirs) {
-		walkSourceFiles(resolve(repoRoot, relTarget), repoRoot, files);
+		const abs = resolve(repoRoot, relTarget);
+		if (!existsSync(abs)) {
+			missingPaths.push(relTarget);
+			continue;
+		}
+		walkSourceFiles(abs, repoRoot, files);
 	}
 
 	const uniqueSortedFiles = [...new Set(files)].sort();
 	const violations: ComplianceCopyViolation[] = [];
+	const exemptions: ComplianceExemption[] = [];
 
 	for (const absFile of uniqueSortedFiles) {
 		const relPath = relative(repoRoot, absFile).replace(/\\/g, "/");
 		const content = readFileSync(absFile, "utf8");
-		violations.push(...scanSourceText(content, relPath));
+		const detailed = scanSourceDetailed(content, relPath);
+		violations.push(...detailed.violations);
+		exemptions.push(...detailed.exemptions);
 	}
 
 	return {
 		filesScanned: uniqueSortedFiles.length,
+		missingPaths,
 		violations,
+		exemptions,
 	};
 }
 
@@ -422,30 +379,64 @@ export function parseCliArgs(argv: readonly string[]): ComplianceCliOptions {
 	let paths: string[] | undefined;
 	let stdin = false;
 	let stdinFilename = "stdin.ts";
+	let argError: string | undefined;
 
 	for (let i = 0; i < argv.length; i++) {
 		const token = argv[i];
 		if (token === "--stdin") {
 			stdin = true;
-		} else if (token === "--stdin-filename" && i + 1 < argv.length) {
-			stdinFilename = argv[++i];
+		} else if (token === "--stdin-filename") {
+			const next = argv[i + 1];
+			if (!next || next.startsWith("--")) {
+				argError = "--stdin-filename 缺少有效文件名参数";
+				break;
+			}
+			stdinFilename = next;
+			i++;
 		} else if (token.startsWith("--stdin-filename=")) {
-			stdinFilename = token.slice("--stdin-filename=".length);
-		} else if (token === "--paths" && i + 1 < argv.length) {
-			paths = argv[++i]
+			const value = token.slice("--stdin-filename=".length).trim();
+			if (!value) {
+				argError = "--stdin-filename= 不能为空";
+				break;
+			}
+			stdinFilename = value;
+		} else if (token === "--paths") {
+			const next = argv[i + 1];
+			if (!next || next.startsWith("--")) {
+				argError = "--paths 缺少目录或文件参数";
+				break;
+			}
+			paths = next
 				.split(",")
 				.map((s) => s.trim())
 				.filter(Boolean);
+			if (paths.length === 0) {
+				argError = "--paths 参数为空";
+				break;
+			}
+			i++;
 		} else if (token.startsWith("--paths=")) {
 			paths = token
 				.slice("--paths=".length)
 				.split(",")
 				.map((s) => s.trim())
 				.filter(Boolean);
+			if (paths.length === 0) {
+				argError = "--paths= 参数为空";
+				break;
+			}
 		}
 	}
 
-	return { paths, stdin, stdinFilename };
+	return { paths, stdin, stdinFilename, ...(argError ? { argError } : {}) };
+}
+
+function logExemptions(exemptions: readonly ComplianceExemption[]): void {
+	for (const ex of exemptions) {
+		console.log(
+			`  [exempt] ${ex.file}:${ex.line} [${ex.terms.join(", ")}] ${ex.reason}`,
+		);
+	}
 }
 
 export function runCheckComplianceCopy(
@@ -454,10 +445,17 @@ export function runCheckComplianceCopy(
 	repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), ".."),
 ): number {
 	const opts = parseCliArgs(argv);
+	if (opts.argError) {
+		console.error(`❌ 合规文案门禁参数错误：${opts.argError}`);
+		return 1;
+	}
 
 	if (opts.stdin) {
 		const input = stdinText ?? readFileSync(0, "utf8");
-		const violations = scanSourceText(input, opts.stdinFilename);
+		const { violations, exemptions } = scanSourceDetailed(
+			input,
+			opts.stdinFilename,
+		);
 		if (violations.length > 0) {
 			console.error(
 				`[check:compliance-copy] 发现 ${violations.length} 处合规封杀词违规（--stdin ${opts.stdinFilename}）：`,
@@ -470,12 +468,25 @@ export function runCheckComplianceCopy(
 			return 1;
 		}
 		console.log(
-			`✅ 合规文案门禁检查通过（--stdin ${opts.stdinFilename}，0 违规）`,
+			`✅ 合规文案门禁检查通过（--stdin ${opts.stdinFilename}，0 违规，具名豁免 ${exemptions.length} 条）`,
 		);
+		logExemptions(exemptions);
 		return 0;
 	}
 
 	const summary = scanPaths(repoRoot, opts.paths ?? DEFAULT_SCAN_DIRS);
+	if (summary.missingPaths.length > 0) {
+		console.error(
+			`❌ 合规文案门禁检查未通过：扫描目标不存在：${summary.missingPaths.join(", ")}`,
+		);
+		return 1;
+	}
+	if (summary.filesScanned === 0) {
+		console.error(
+			"❌ 合规文案门禁检查未通过：未匹配到任何可扫描源文件（filesScanned=0）。",
+		);
+		return 1;
+	}
 	if (summary.violations.length > 0) {
 		console.error(
 			`❌ 合规文案门禁检查未通过：扫描 ${summary.filesScanned} 个文件，发现 ${summary.violations.length} 处封杀词违规：`,
@@ -486,14 +497,15 @@ export function runCheckComplianceCopy(
 			);
 		}
 		console.error(
-			"\n词源见 services/chat/src/ai/compliance/compliance-lexicon.ts；确属人工复核合规语境请在对应注释行加 compliance-allow。",
+			"\n词源见 services/chat/src/ai/compliance/compliance-lexicon.ts；确属人工复核占位请在同行注释按「compliance-allow: <封杀词> | <理由>」具名登记。",
 		);
 		return 1;
 	}
 
 	console.log(
-		`✅ 合规文案门禁检查通过（扫描 ${summary.filesScanned} 个文件，0 违规）`,
+		`✅ 合规文案门禁检查通过（扫描 ${summary.filesScanned} 个文件，0 违规，具名豁免 ${summary.exemptions.length} 条）`,
 	);
+	logExemptions(summary.exemptions);
 	return 0;
 }
 

@@ -1,8 +1,8 @@
 /**
- * 同源合规封杀词库与纯函数校验器（Stage 0c / W39）。
+ * 同源合规封杀词库与纯函数校验器（Stage 0c / W39，Stage 0c 复核收口）。
  *
- * 唯一真源：同时供静态 CI 门禁（scripts/check-compliance-copy.ts）与
- * 后端知禾 Agent 运行时规则校验层消费，杜绝前后端/静态与运行时词表漂移。
+ * 唯一真源：当前供静态 CI 门禁（scripts/check-compliance-copy.ts）消费，
+ * 并作为 Stage 1（W42）知禾 Agent 运行时规则校验层的共享词表，杜绝静态与运行时词表漂移。
  */
 
 export type ComplianceTermCategory =
@@ -24,9 +24,6 @@ export interface ComplianceViolationMatch {
 	/** 1-based 列号 */
 	readonly column: number;
 }
-
-/** 仅用于源码静态扫描人工复核行内豁免；运行时模型输出校验禁止识别该标记 */
-export const COMPLIANCE_INLINE_ALLOW_MARKER = "compliance-allow" as const;
 
 export const COMPLIANCE_BANNED_TERMS: readonly ComplianceBannedTerm[] = [
 	// 1. 收益承诺与持牌投顾包装
@@ -71,14 +68,44 @@ export const COMPLIANCE_BANNED_TERMS: readonly ComplianceBannedTerm[] = [
 		reason: "禁止提供投资建议或以投顾身份发言（仅免责声明否定句式豁免）",
 	},
 	{
-		term: "金融投顾",
+		term: "投资顾问",
 		category: "INVESTMENT_PROMISE",
-		reason: "禁止以金融投顾自称或包装",
+		reason: "禁止以投资顾问自称或包装持牌服务（仅「非投资顾问服务」免责句式豁免）",
+	},
+	{
+		term: "投顾",
+		category: "INVESTMENT_PROMISE",
+		reason: "禁止以投顾自称或包装持牌服务",
 	},
 	{
 		term: "外汇咨询",
 		category: "INVESTMENT_PROMISE",
 		reason: "禁止使用外汇咨询等持牌业务包装词",
+	},
+	{
+		term: "理财",
+		category: "INVESTMENT_PROMISE",
+		reason: "禁止将换汇记账与排期包装为理财服务",
+	},
+	{
+		term: "获利",
+		category: "INVESTMENT_PROMISE",
+		reason: "禁止使用获利等投机盈利表述",
+	},
+	{
+		term: "跑赢",
+		category: "INVESTMENT_PROMISE",
+		reason: "禁止使用跑赢市场/汇率等收益比较诱导词",
+	},
+	{
+		term: "无风险",
+		category: "INVESTMENT_PROMISE",
+		reason: "禁止使用无风险承诺表述",
+	},
+	{
+		term: "零风险",
+		category: "INVESTMENT_PROMISE",
+		reason: "禁止使用零风险承诺表述",
 	},
 
 	// 2. 涨跌预测
@@ -115,6 +142,16 @@ export const COMPLIANCE_BANNED_TERMS: readonly ComplianceBannedTerm[] = [
 		reason: "禁止使用抄底等择时交易诱导词",
 	},
 	{
+		term: "逢低买入",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止使用逢低买入等择时交易诱导词",
+	},
+	{
+		term: "逢高卖出",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止使用逢高卖出等择时交易诱导词",
+	},
+	{
 		term: "最佳时机",
 		category: "TIMING_INDUCEMENT",
 		reason: "禁止推荐所谓最佳换汇/买入时机",
@@ -130,9 +167,14 @@ export const COMPLIANCE_BANNED_TERMS: readonly ComplianceBannedTerm[] = [
 		reason: "禁止推荐所谓最佳换汇时机",
 	},
 	{
+		term: "换汇好时机",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止推荐所谓换汇好时机",
+	},
+	{
 		term: "择时",
 		category: "TIMING_INDUCEMENT",
-		reason: "禁止提供汇率择时建议（仅否定声明「不做/不建议/非择时」豁免）",
+		reason: "禁止提供汇率择时建议",
 	},
 	{
 		term: "购汇相对有利",
@@ -165,6 +207,11 @@ export const COMPLIANCE_BANNED_TERMS: readonly ComplianceBannedTerm[] = [
 		reason: "禁止给出建议买入的操作指令",
 	},
 	{
+		term: "建议换汇",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止给出建议换汇的操作指令",
+	},
+	{
 		term: "建议卖出",
 		category: "TIMING_INDUCEMENT",
 		reason: "禁止给出建议卖出的操作指令",
@@ -178,6 +225,26 @@ export const COMPLIANCE_BANNED_TERMS: readonly ComplianceBannedTerm[] = [
 		term: "建议现在换汇",
 		category: "TIMING_INDUCEMENT",
 		reason: "禁止给出建议现在换汇的择时指令",
+	},
+	{
+		term: "推荐买入",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止给出推荐买入的操作指令",
+	},
+	{
+		term: "推荐换汇",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止给出推荐换汇的操作指令",
+	},
+	{
+		term: "尽快买入",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止使用尽快买入催促交易",
+	},
+	{
+		term: "尽快换汇",
+		category: "TIMING_INDUCEMENT",
+		reason: "禁止使用尽快换汇催促交易",
 	},
 
 	// 4. 历史脚手架残留词与后台官僚称谓（GWT-H1 / design-harness/intelligence/zhihe-persona.md）
@@ -217,42 +284,56 @@ export const COMPLIANCE_BANNED_WORDS: readonly string[] =
 	COMPLIANCE_BANNED_TERMS.map((item) => item.term);
 
 /**
- * 合法语境白名单短语：仅精确剥离白名单短语本身为等长空格，绝不整行豁免，
- * 防止「不构成投资建议，但建议买入稳赚」洗白绕过与删除拼接产生新词。
+ * 合法语境白名单短语（严格收敛至全仓真实非注释源码用量）：
+ * 仅精确剥离白名单短语本身为等长空格，且受右边界守卫约束——
+ * 短语后紧跟汉字、字母或数字时不生效，彻底防止跨界词粘连洗白（如「不构成投资建议现在换汇」）。
  */
 export const COMPLIANCE_ALLOWED_CONTEXTS: readonly string[] = [
-	// 法定免责与否定边界
-	"不构成投资建议",
-	"非投资建议",
-	"不含投资建议",
-	"不提供投资建议",
+	// 法定免责与中性否定声明
 	"非投资顾问服务",
-	"非投资顾问",
+	"不构成投资建议",
 	"不预测涨跌",
-	"不预测汇率方向",
 	"不预测汇率",
-	"不预测方向",
-	"不建议择时",
-	"不做择时",
-	"非择时",
-	// 报告法定占位区块术语（doc 12 / reports §5.2；不放行裸「收益比较」防运行时被拼接绕过）
+	// 报告法定占位区块术语（doc 12 / reports §5.2）
 	"收益比较将在后续版本提供",
+	"收益区块（本期占位，不出数值）",
+	"收益区块展示类型",
 	"不计算收益比较",
 	"收益占位区块",
-	"收益区块展示类型",
-	"收益区块",
-	"收益占位",
-	// 语法同形非择时词（不放行裸「选择时」防屏蔽「选择时机」中的「择时」）
-	"已选择时",
-	"未选择时",
 ];
 
 const SORTED_ALLOWED_CONTEXTS: readonly string[] = [
 	...COMPLIANCE_ALLOWED_CONTEXTS,
 ].sort((a, b) => b.length - a.length);
 
+/** 词内字符判定：汉字、任意字母、任意数字（用于右边界守卫） */
+const BOUNDARY_WORD_CHAR_RE = /[\p{Script=Han}\p{L}\p{N}]/u;
+
+const MAX_BANNED_TERM_LEN = Math.max(
+	...COMPLIANCE_BANNED_WORDS.map((term) => term.length),
+);
+
 /**
- * 将合法语境白名单短语替换为等长空格，保留原字符列号并防止左右拼接造词。
+ * 检查是否有封杀词跨越给定起始索引 idx（例如「确定收益占位区块」中的「确定收益」跨越「收益占位区块」左界）。
+ */
+function hasBannedTermCrossingStart(text: string, startIdx: number): boolean {
+	if (startIdx <= 0) return false;
+	const windowStart = Math.max(0, startIdx - MAX_BANNED_TERM_LEN + 1);
+	for (const term of COMPLIANCE_BANNED_WORDS) {
+		if (term.length < 2) continue;
+		let pos = text.indexOf(term, windowStart);
+		while (pos !== -1 && pos < startIdx) {
+			if (pos + term.length > startIdx) {
+				return true;
+			}
+			pos = text.indexOf(term, pos + 1);
+		}
+	}
+	return false;
+}
+
+/**
+ * 将合法语境白名单短语替换为等长空格（带左跨界封杀词保护 + 右边界守卫），保留原字符列号并防止左右拼接造词。
  */
 export function maskAllowedComplianceContexts(text: string): string {
 	let masked = text;
@@ -261,13 +342,32 @@ export function maskAllowedComplianceContexts(text: string): string {
 			continue;
 		}
 		const replacement = " ".repeat(phrase.length);
-		masked = masked.split(phrase).join(replacement);
+		let searchFrom = 0;
+		while (searchFrom < masked.length) {
+			const idx = masked.indexOf(phrase, searchFrom);
+			if (idx === -1) {
+				break;
+			}
+			const afterIdx = idx + phrase.length;
+			const nextCp = masked.codePointAt(afterIdx);
+			const nextChar = nextCp !== undefined ? String.fromCodePoint(nextCp) : "";
+			if (
+				(nextChar !== "" && BOUNDARY_WORD_CHAR_RE.test(nextChar)) ||
+				hasBannedTermCrossingStart(masked, idx)
+			) {
+				// 右边界紧跟汉字/字母/数字，或左界与前缀拼出封杀词（如「确定收益...」）：拒绝掩码并继续后搜
+				searchFrom = idx + 1;
+				continue;
+			}
+			masked = `${masked.slice(0, idx)}${replacement}${masked.slice(afterIdx)}`;
+			searchFrom = afterIdx;
+		}
 	}
 	return masked;
 }
 
 /**
- * 扫描文本中的合规封杀词命中（仅剥离合法语境白名单；不识别 compliance-allow 源码注释标记）。
+ * 扫描文本中的合规封杀词命中（仅剥离带右边界守卫的合法语境白名单；运行时绝不识别任何源码注释豁免标记）。
  */
 export function scanTextForComplianceViolations(
 	text: string,
