@@ -1309,6 +1309,166 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/organizations/current/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 列出本人在当前组织的预演单（按创建时间倒序）
+         * @description 只返回当前操作者在当前组织发起的提案，读前自动推进过期状态。
+         */
+        get: operations["ProposalController_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 获取当前组织本人待确认预演单角标计数
+         * @description 返回 PENDING / STALE / 总活跃数与 20 条上限，供顶栏角标轮询。
+         */
+        get: operations["ProposalController_summary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 获取单条预演单详情
+         * @description 仅本人 + 当前组织可见，跨组织或他人提案统一 404。
+         */
+        get: operations["ProposalController_getById"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/batch-dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 批量收起待处理预演单
+         * @description 用于攒满 20 张上限时的批量清理，不改任何账本。
+         */
+        post: operations["ProposalController_batchDismiss"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 原位微调只读重算
+         * @description 不写数据库、不重调大模型，仅基于最新账本重算排期与影响并返回差异。
+         */
+        post: operations["ProposalController_previewEdit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/{id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 确认记入账本
+         * @description 持组织锁检查修订号与时效：输出一致直接同事务写账本并置 CONFIRMED；存在漂移提交 STALE 并返回 409 PROPOSAL_STALE。
+         */
+        post: operations["ProposalController_confirm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/{id}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 收起单条预演单
+         * @description 将 PENDING / STALE 预演单标记为 DISMISSED，不改任何账本。
+         */
+        post: operations["ProposalController_dismiss"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/organizations/current/proposals/{id}/recompute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 按最新账本重新试算预演单
+         * @description STALE 状态刷新原地快照；EXPIRED / LEGACY 状态基于原参数生成新 PENDING 预演单。
+         */
+        post: operations["ProposalController_recompute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ai/conversations": {
         parameters: {
             query?: never;
@@ -4154,6 +4314,8 @@ export interface components {
              * @description 记账起点（未建账为 null；UTC ISO）
              */
             ledgerStartedAt?: string | null;
+            /** @description 当前组织 ACTIVE 成员数（Solo-First / Team-on-Demand 判定真源） */
+            memberCount: number;
             /** @description 组织数据请求锁状态 */
             dataRequestLock: components["schemas"]["OrganizationLockDto"];
         };
@@ -4340,6 +4502,199 @@ export interface components {
              * @enum {string}
              */
             role: "ADMIN" | "FINANCE" | "OPERATOR" | "VIEWER";
+        };
+        ProposalErrorDto: {
+            /** @description 错误码 */
+            code: string;
+            /** @description 错误描述 */
+            message: string;
+        };
+        ProposalViewDto: {
+            /** @description 提案 ID */
+            id: string;
+            /** @description 所属组织 ID */
+            organizationId: string;
+            /** @description 关联 AI 会话 ID */
+            conversationId?: string | null;
+            /** @description 关联 AI 消息 ID */
+            messageId?: string | null;
+            /** @description 关联 Agent 运行 ID */
+            agentRunId?: string | null;
+            /** @description 起草人 User ID（个人注销后置空） */
+            createdById?: string | null;
+            /** @description 确认人 User ID（个人注销后置空） */
+            confirmedById?: string | null;
+            /**
+             * @description 提案类型
+             * @enum {string}
+             */
+            kind: "PLAN_CREATE" | "PLAN_ADJUST" | "TX_BUY" | "USAGE_RECORD" | "CORRECTION_APPLY";
+            /**
+             * @description 提案状态（8 态）
+             * @enum {string}
+             */
+            status: "PENDING" | "STALE" | "CONFIRMED" | "DISMISSED" | "EXPIRED" | "SUPERSEDED" | "INVALIDATED" | "LEGACY";
+            /** @description 作废原因说明 */
+            invalidReason?: string | null;
+            /** @description 幂等替代键 */
+            supersedeKey?: string | null;
+            /** @description 提案输入参数载荷（JSON） */
+            inputPayload: Record<string, never>;
+            /** @description 试算预览快照（JSON） */
+            previewSnapshot: Record<string, never>;
+            /** @description 试算基准账本修订号 { [currencyCode]: revisionString } */
+            baseRevisions: {
+                [key: string]: string;
+            };
+            /** @description 目标记录版本号（预留） */
+            targetVersion?: number | null;
+            /** @description 参考报价时间戳（UTC ISO） */
+            quoteAt?: string | null;
+            /** @description 容器过期时间（UTC ISO） */
+            expiresAt: string;
+            /** @description 确认落库的目标实体类型 */
+            committedTargetType?: string | null;
+            /** @description 确认落库的目标实体 ID */
+            committedTargetId?: string | null;
+            /** @description 创建时间（UTC ISO） */
+            createdAt: string;
+            /** @description 终态完结时间（UTC ISO） */
+            resolvedAt?: string | null;
+        };
+        ProposalListDto: {
+            /** @description 提案列表 */
+            items: components["schemas"]["ProposalViewDto"][];
+        };
+        ProposalSummaryDto: {
+            /** @description PENDING 状态数 */
+            pendingCount: number;
+            /** @description STALE 状态数 */
+            staleCount: number;
+            /** @description 活跃待处理总数（PENDING + STALE） */
+            activeCount: number;
+            /** @description 每成员每组织活跃待处理上限 */
+            activeLimit: number;
+        };
+        ListProposalsQueryDto: {
+            /**
+             * @description 按状态过滤
+             * @enum {string}
+             */
+            status?: "PENDING" | "STALE" | "CONFIRMED" | "DISMISSED" | "EXPIRED" | "SUPERSEDED" | "INVALIDATED" | "LEGACY";
+            /** @description 按会话 ID 过滤 */
+            conversationId?: string;
+            /**
+             * @description 返回上限（1~100，默认 50）
+             * @default 50
+             */
+            limit: number;
+        };
+        PreviewEditProposalDto: {
+            /** @description 用户原位微调后的部分或完整参数（如 targetAmount / allocatedAmount / expectUseDate / prepLeadDays / pacePreference） */
+            inputPayload: Record<string, never>;
+        };
+        ProposalPreviewDiffItemDto: {
+            /** @description 变更字段路径 */
+            field: string;
+            /** @description 字段展示名 */
+            label: string;
+            /** @description 更新前数值串 */
+            before: string;
+            /** @description 更新后数值串 */
+            after: string;
+        };
+        ProposalPreviewEditResultDto: {
+            /** @description 提案 ID */
+            proposalId: string;
+            /** @description 提案类型 */
+            kind: string;
+            /** @description 合并规范化后的输入参数 */
+            inputPayload: Record<string, never>;
+            /** @description 只读重算后的新预览快照 */
+            previewSnapshot: Record<string, never>;
+            /** @description 重算所依据的账本修订号 */
+            baseRevisions: {
+                [key: string]: string;
+            };
+            /** @description 输入字段差异 */
+            fieldDiff: Record<string, never>;
+            /** @description 相较原提案预览快照的输出差异列表 */
+            previewDiff: components["schemas"]["ProposalPreviewDiffItemDto"][];
+        };
+        ConfirmProposalDto: {
+            /** @description 用户微调后的参数（若携带则先合并重算并检查差异与约束） */
+            inputPayload?: Record<string, never>;
+            /** @description STALE 状态下前端用户勾选「我已核对最新数字」确认放行标记 */
+            acknowledgedStale?: boolean;
+            /** @description 已完成计划重开确认标记（PLAN_ADJUST 触发重开时需确认） */
+            acknowledgedReopen?: boolean;
+        };
+        ProposalConfirmResultDto: {
+            /** @description 确认后的提案视图（CONFIRMED） */
+            proposal: components["schemas"]["ProposalViewDto"];
+            /** @description PLAN_CREATE 确认落库后的正式计划 */
+            committedPlan?: components["schemas"]["PlanDto"] | null;
+            /** @description PLAN_ADJUST 确认落库后的正式计划详情 */
+            committedPlanDetail?: components["schemas"]["PlanDetailDto"] | null;
+            /** @description 账本期间有他处变更但本次结果一致，已静默刷新基准修订号并完成入账 */
+            revisionRefreshed: boolean;
+        };
+        BatchDismissProposalsDto: {
+            /** @description 要收起不记的提案 ID 列表（1~50 条） */
+            ids: string[];
+        };
+        BatchDismissResultDto: {
+            /** @description 成功收起的提案 ID 列表 */
+            dismissedIds: string[];
+            /** @description 实际收起数量 */
+            dismissedCount: number;
+            /** @description 已不在活跃态或无权跳过的 ID 列表 */
+            skippedIds: string[];
+        };
+        RecomputeProposalResultDto: {
+            /** @description 重算生成或刷新的活跃提案视图 */
+            proposal: components["schemas"]["ProposalViewDto"];
+            /** @description 若由 EXPIRED / LEGACY 重开新提案，返回原提案 ID */
+            replacedProposalId?: string | null;
+        };
+        ProposalStaleDataDto: {
+            /**
+             * @description 漂移原因
+             * @enum {string}
+             */
+            reason: "LEDGER_DRIFT" | "TARGET_CHANGED" | "QUOTE_EXPIRED";
+            /** @description 新旧预览差异列表 */
+            diff: components["schemas"]["ProposalPreviewDiffItemDto"][];
+            /** @description 刷新后的最新试算预览快照 */
+            refreshedPreview: {
+                [key: string]: unknown;
+            };
+            /** @description 刷新后的账本基准修订号 { [currencyCode]: revisionString } */
+            baseRevisions: {
+                [key: string]: string;
+            };
+        };
+        ProposalStaleErrorDto: {
+            /** @description 错误码 */
+            code: string;
+            /** @description 错误描述 */
+            message: string;
+            /** @description 409 PROPOSAL_STALE 漂移详情（PROPOSAL_INVALID_TRANSITION 无此字段） */
+            data?: components["schemas"]["ProposalStaleDataDto"];
+        };
+        ProposalLimitDataDto: {
+            /** @description 活跃预演单上限（默认 20） */
+            limit: number;
+            /** @description 当前活跃预演单数量 */
+            activeCount: number;
+        };
+        ProposalLimitErrorDto: {
+            /** @description 错误码 */
+            code: string;
+            /** @description 错误描述 */
+            message: string;
+            /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情（PROPOSAL_INVALID_TRANSITION 无此字段） */
+            data?: components["schemas"]["ProposalLimitDataDto"];
         };
         ListConversationsQueryDto: {
             /**
@@ -7362,6 +7717,412 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    ProposalController_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 获取成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["ProposalListDto"];
+                        message?: string;
+                    };
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 获取成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["ProposalSummaryDto"];
+                        message?: string;
+                    };
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_getById: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 获取成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["ProposalViewDto"];
+                        message?: string;
+                    };
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_batchDismiss: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchDismissProposalsDto"];
+            };
+        };
+        responses: {
+            /** @description 收起完成 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["BatchDismissResultDto"];
+                        message?: string;
+                    };
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_previewEdit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewEditProposalDto"];
+            };
+        };
+        responses: {
+            /** @description 只读试算成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["ProposalPreviewEditResultDto"];
+                        message?: string;
+                    };
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_confirm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmProposalDto"];
+            };
+        };
+        responses: {
+            /** @description 确认入账成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["ProposalConfirmResultDto"];
+                        message?: string;
+                    };
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 409 PROPOSAL_STALE（携带 diff/refreshedPreview/baseRevisions）或 PROPOSAL_INVALID_TRANSITION */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalStaleErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_dismiss: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 收起成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["ProposalViewDto"];
+                        message?: string;
+                    };
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+        };
+    };
+    ProposalController_recompute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 重算成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example true */
+                        success?: boolean;
+                        data?: components["schemas"]["RecomputeProposalResultDto"];
+                        message?: string;
+                    };
+                };
+            };
+            /** @description 403 PERMISSION_DENIED 或双锁阻断 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalErrorDto"];
+                };
+            };
+            /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED（携带 limit/activeCount）或 PROPOSAL_INVALID_TRANSITION */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalLimitErrorDto"];
+                };
             };
         };
     };

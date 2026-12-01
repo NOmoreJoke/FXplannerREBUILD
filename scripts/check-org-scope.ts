@@ -45,6 +45,7 @@ export interface ScanOrgScopeResult {
 export const TARGET_MODULES = [
 	"account",
 	"plan",
+	"proposal",
 	"transaction",
 	"usage",
 	"correction",
@@ -69,6 +70,8 @@ export const TENANT_MODELS = new Set([
 	"reminder",
 	"organizationSettings",
 	"aiConversation",
+	"agentProposal",
+	"ledgerRevision",
 ]);
 
 export const SHARED_LEDGER_MODELS_RULE_B = new Set([
@@ -82,6 +85,8 @@ export const SHARED_LEDGER_MODELS_RULE_B = new Set([
 	"correction",
 	"reminder",
 	"organizationSettings",
+	"agentProposal",
+	"ledgerRevision",
 ]);
 
 const SINGLE_RECORD_METHODS = new Set([
@@ -133,6 +138,8 @@ const TENANT_SQL_TABLES = [
 	"reminders",
 	"organization_settings",
 	"ai_conversations",
+	"agent_proposals",
+	"ledger_revisions",
 ] as const;
 
 const TENANT_SQL_TABLE_RE = new RegExp(

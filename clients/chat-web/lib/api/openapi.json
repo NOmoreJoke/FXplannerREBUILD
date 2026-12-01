@@ -3921,6 +3921,568 @@
         ]
       }
     },
+    "/api/organizations/current/proposals": {
+      "get": {
+        "description": "只返回当前操作者在当前组织发起的提案，读前自动推进过期状态。",
+        "operationId": "ProposalController_list",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "获取成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ProposalListDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "列出本人在当前组织的预演单（按创建时间倒序）",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/summary": {
+      "get": {
+        "description": "返回 PENDING / STALE / 总活跃数与 20 条上限，供顶栏角标轮询。",
+        "operationId": "ProposalController_summary",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "获取成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ProposalSummaryDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "获取当前组织本人待确认预演单角标计数",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/{id}": {
+      "get": {
+        "description": "仅本人 + 当前组织可见，跨组织或他人提案统一 404。",
+        "operationId": "ProposalController_getById",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "获取成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ProposalViewDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "获取单条预演单详情",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/batch-dismiss": {
+      "post": {
+        "description": "用于攒满 20 张上限时的批量清理，不改任何账本。",
+        "operationId": "ProposalController_batchDismiss",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchDismissProposalsDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "收起完成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/BatchDismissResultDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "批量收起待处理预演单",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/{id}/preview": {
+      "post": {
+        "description": "不写数据库、不重调大模型，仅基于最新账本重算排期与影响并返回差异。",
+        "operationId": "ProposalController_previewEdit",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewEditProposalDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "只读试算成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ProposalPreviewEditResultDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "原位微调只读重算",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/{id}/confirm": {
+      "post": {
+        "description": "持组织锁检查修订号与时效：输出一致直接同事务写账本并置 CONFIRMED；存在漂移提交 STALE 并返回 409 PROPOSAL_STALE。",
+        "operationId": "ProposalController_confirm",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmProposalDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "确认入账成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ProposalConfirmResultDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "409 PROPOSAL_STALE（携带 diff/refreshedPreview/baseRevisions）或 PROPOSAL_INVALID_TRANSITION",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalStaleErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "确认记入账本",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/{id}/dismiss": {
+      "post": {
+        "description": "将 PENDING / STALE 预演单标记为 DISMISSED，不改任何账本。",
+        "operationId": "ProposalController_dismiss",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "收起成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ProposalViewDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "收起单条预演单",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/organizations/current/proposals/{id}/recompute": {
+      "post": {
+        "description": "STALE 状态刷新原地快照；EXPIRED / LEGACY 状态基于原参数生成新 PENDING 预演单。",
+        "operationId": "ProposalController_recompute",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "重算成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RecomputeProposalResultDto"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 PERMISSION_DENIED 或双锁阻断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 PROPOSAL_NOT_FOUND 或 ORGANIZATION_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED（携带 limit/activeCount）或 PROPOSAL_INVALID_TRANSITION",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalLimitErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "按最新账本重新试算预演单",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
     "/api/ai/conversations": {
       "get": {
         "description": "仅返回本人且属于当前组织的会话，按 lastMessageAt 倒序；幂等只读。严格只看当前组织会话（组织维度无兼容回落分支）。未配 LLM key 或总开关关闭时 503 整体降级。",
@@ -8812,6 +9374,10 @@
             "nullable": true,
             "format": "date-time"
           },
+          "memberCount": {
+            "type": "number",
+            "description": "当前组织 ACTIVE 成员数（Solo-First / Team-on-Demand 判定真源）"
+          },
           "dataRequestLock": {
             "description": "组织数据请求锁状态",
             "allOf": [
@@ -8827,6 +9393,7 @@
           "role",
           "capabilities",
           "onboardingCompleted",
+          "memberCount",
           "dataRequestLock"
         ]
       },
@@ -9243,6 +9810,540 @@
         "required": [
           "email",
           "role"
+        ]
+      },
+      "ProposalErrorDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "错误码"
+          },
+          "message": {
+            "type": "string",
+            "description": "错误描述"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "ProposalViewDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "提案 ID"
+          },
+          "organizationId": {
+            "type": "string",
+            "description": "所属组织 ID"
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "关联 AI 会话 ID",
+            "nullable": true
+          },
+          "messageId": {
+            "type": "string",
+            "description": "关联 AI 消息 ID",
+            "nullable": true
+          },
+          "agentRunId": {
+            "type": "string",
+            "description": "关联 Agent 运行 ID",
+            "nullable": true
+          },
+          "createdById": {
+            "type": "string",
+            "description": "起草人 User ID（个人注销后置空）",
+            "nullable": true
+          },
+          "confirmedById": {
+            "type": "string",
+            "description": "确认人 User ID（个人注销后置空）",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "description": "提案类型",
+            "enum": [
+              "PLAN_CREATE",
+              "PLAN_ADJUST",
+              "TX_BUY",
+              "USAGE_RECORD",
+              "CORRECTION_APPLY"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "提案状态（8 态）",
+            "enum": [
+              "PENDING",
+              "STALE",
+              "CONFIRMED",
+              "DISMISSED",
+              "EXPIRED",
+              "SUPERSEDED",
+              "INVALIDATED",
+              "LEGACY"
+            ]
+          },
+          "invalidReason": {
+            "type": "string",
+            "description": "作废原因说明",
+            "nullable": true
+          },
+          "supersedeKey": {
+            "type": "string",
+            "description": "幂等替代键",
+            "nullable": true
+          },
+          "inputPayload": {
+            "type": "object",
+            "description": "提案输入参数载荷（JSON）"
+          },
+          "previewSnapshot": {
+            "type": "object",
+            "description": "试算预览快照（JSON）"
+          },
+          "baseRevisions": {
+            "type": "object",
+            "description": "试算基准账本修订号 { [currencyCode]: revisionString }",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "targetVersion": {
+            "type": "number",
+            "description": "目标记录版本号（预留）",
+            "nullable": true
+          },
+          "quoteAt": {
+            "type": "string",
+            "description": "参考报价时间戳（UTC ISO）",
+            "nullable": true
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "容器过期时间（UTC ISO）"
+          },
+          "committedTargetType": {
+            "type": "string",
+            "description": "确认落库的目标实体类型",
+            "nullable": true
+          },
+          "committedTargetId": {
+            "type": "string",
+            "description": "确认落库的目标实体 ID",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "创建时间（UTC ISO）"
+          },
+          "resolvedAt": {
+            "type": "string",
+            "description": "终态完结时间（UTC ISO）",
+            "nullable": true
+          }
+        },
+        "required": [
+          "id",
+          "organizationId",
+          "kind",
+          "status",
+          "inputPayload",
+          "previewSnapshot",
+          "baseRevisions",
+          "expiresAt",
+          "createdAt"
+        ]
+      },
+      "ProposalListDto": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "description": "提案列表",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalViewDto"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "ProposalSummaryDto": {
+        "type": "object",
+        "properties": {
+          "pendingCount": {
+            "type": "number",
+            "description": "PENDING 状态数"
+          },
+          "staleCount": {
+            "type": "number",
+            "description": "STALE 状态数"
+          },
+          "activeCount": {
+            "type": "number",
+            "description": "活跃待处理总数（PENDING + STALE）"
+          },
+          "activeLimit": {
+            "type": "number",
+            "description": "每成员每组织活跃待处理上限"
+          }
+        },
+        "required": [
+          "pendingCount",
+          "staleCount",
+          "activeCount",
+          "activeLimit"
+        ]
+      },
+      "ListProposalsQueryDto": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "按状态过滤",
+            "enum": [
+              "PENDING",
+              "STALE",
+              "CONFIRMED",
+              "DISMISSED",
+              "EXPIRED",
+              "SUPERSEDED",
+              "INVALIDATED",
+              "LEGACY"
+            ]
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "按会话 ID 过滤"
+          },
+          "limit": {
+            "type": "number",
+            "description": "返回上限（1~100，默认 50）",
+            "default": 50
+          }
+        }
+      },
+      "PreviewEditProposalDto": {
+        "type": "object",
+        "properties": {
+          "inputPayload": {
+            "type": "object",
+            "description": "用户原位微调后的部分或完整参数（如 targetAmount / allocatedAmount / expectUseDate / prepLeadDays / pacePreference）"
+          }
+        },
+        "required": [
+          "inputPayload"
+        ]
+      },
+      "ProposalPreviewDiffItemDto": {
+        "type": "object",
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "变更字段路径"
+          },
+          "label": {
+            "type": "string",
+            "description": "字段展示名"
+          },
+          "before": {
+            "type": "string",
+            "description": "更新前数值串"
+          },
+          "after": {
+            "type": "string",
+            "description": "更新后数值串"
+          }
+        },
+        "required": [
+          "field",
+          "label",
+          "before",
+          "after"
+        ]
+      },
+      "ProposalPreviewEditResultDto": {
+        "type": "object",
+        "properties": {
+          "proposalId": {
+            "type": "string",
+            "description": "提案 ID"
+          },
+          "kind": {
+            "type": "string",
+            "description": "提案类型"
+          },
+          "inputPayload": {
+            "type": "object",
+            "description": "合并规范化后的输入参数"
+          },
+          "previewSnapshot": {
+            "type": "object",
+            "description": "只读重算后的新预览快照"
+          },
+          "baseRevisions": {
+            "type": "object",
+            "description": "重算所依据的账本修订号",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "fieldDiff": {
+            "type": "object",
+            "description": "输入字段差异"
+          },
+          "previewDiff": {
+            "description": "相较原提案预览快照的输出差异列表",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalPreviewDiffItemDto"
+            }
+          }
+        },
+        "required": [
+          "proposalId",
+          "kind",
+          "inputPayload",
+          "previewSnapshot",
+          "baseRevisions",
+          "fieldDiff",
+          "previewDiff"
+        ]
+      },
+      "ConfirmProposalDto": {
+        "type": "object",
+        "properties": {
+          "inputPayload": {
+            "type": "object",
+            "description": "用户微调后的参数（若携带则先合并重算并检查差异与约束）"
+          },
+          "acknowledgedStale": {
+            "type": "boolean",
+            "description": "STALE 状态下前端用户勾选「我已核对最新数字」确认放行标记"
+          },
+          "acknowledgedReopen": {
+            "type": "boolean",
+            "description": "已完成计划重开确认标记（PLAN_ADJUST 触发重开时需确认）"
+          }
+        }
+      },
+      "ProposalConfirmResultDto": {
+        "type": "object",
+        "properties": {
+          "proposal": {
+            "description": "确认后的提案视图（CONFIRMED）",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProposalViewDto"
+              }
+            ]
+          },
+          "committedPlan": {
+            "description": "PLAN_CREATE 确认落库后的正式计划",
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanDto"
+              }
+            ]
+          },
+          "committedPlanDetail": {
+            "description": "PLAN_ADJUST 确认落库后的正式计划详情",
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanDetailDto"
+              }
+            ]
+          },
+          "revisionRefreshed": {
+            "type": "boolean",
+            "description": "账本期间有他处变更但本次结果一致，已静默刷新基准修订号并完成入账"
+          }
+        },
+        "required": [
+          "proposal",
+          "revisionRefreshed"
+        ]
+      },
+      "BatchDismissProposalsDto": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "description": "要收起不记的提案 ID 列表（1~50 条）",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      },
+      "BatchDismissResultDto": {
+        "type": "object",
+        "properties": {
+          "dismissedIds": {
+            "description": "成功收起的提案 ID 列表",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "dismissedCount": {
+            "type": "number",
+            "description": "实际收起数量"
+          },
+          "skippedIds": {
+            "description": "已不在活跃态或无权跳过的 ID 列表",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "dismissedIds",
+          "dismissedCount",
+          "skippedIds"
+        ]
+      },
+      "RecomputeProposalResultDto": {
+        "type": "object",
+        "properties": {
+          "proposal": {
+            "description": "重算生成或刷新的活跃提案视图",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProposalViewDto"
+              }
+            ]
+          },
+          "replacedProposalId": {
+            "type": "string",
+            "description": "若由 EXPIRED / LEGACY 重开新提案，返回原提案 ID",
+            "nullable": true
+          }
+        },
+        "required": [
+          "proposal"
+        ]
+      },
+      "ProposalStaleDataDto": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "漂移原因",
+            "enum": [
+              "LEDGER_DRIFT",
+              "TARGET_CHANGED",
+              "QUOTE_EXPIRED"
+            ]
+          },
+          "diff": {
+            "description": "新旧预览差异列表",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalPreviewDiffItemDto"
+            }
+          },
+          "refreshedPreview": {
+            "type": "object",
+            "description": "刷新后的最新试算预览快照",
+            "additionalProperties": true
+          },
+          "baseRevisions": {
+            "type": "object",
+            "description": "刷新后的账本基准修订号 { [currencyCode]: revisionString }",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "reason",
+          "diff",
+          "refreshedPreview",
+          "baseRevisions"
+        ]
+      },
+      "ProposalStaleErrorDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "错误码"
+          },
+          "message": {
+            "type": "string",
+            "description": "错误描述"
+          },
+          "data": {
+            "description": "409 PROPOSAL_STALE 漂移详情（PROPOSAL_INVALID_TRANSITION 无此字段）",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProposalStaleDataDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "ProposalLimitDataDto": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "number",
+            "description": "活跃预演单上限（默认 20）"
+          },
+          "activeCount": {
+            "type": "number",
+            "description": "当前活跃预演单数量"
+          }
+        },
+        "required": [
+          "limit",
+          "activeCount"
+        ]
+      },
+      "ProposalLimitErrorDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "错误码"
+          },
+          "message": {
+            "type": "string",
+            "description": "错误描述"
+          },
+          "data": {
+            "description": "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情（PROPOSAL_INVALID_TRANSITION 无此字段）",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProposalLimitDataDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "message"
         ]
       },
       "ListConversationsQueryDto": {

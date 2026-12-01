@@ -26,6 +26,7 @@ import { AiModule } from "./ai/ai.module";
 import { AuditModule } from "./audit/audit.module";
 import { AuthorizationModule } from "./authorization/authorization.module";
 import { OrganizationModule } from "./organization/organization.module";
+import { ProposalModule } from "./proposal/proposal.module";
 
 @Module({
 	imports: [
@@ -58,6 +59,8 @@ import { OrganizationModule } from "./organization/organization.module";
 		// ToB R1（技术方案 §4.3）：组织上下文/权限 Guard 与组织 CRUD，唯一注册点
 		AuthorizationModule,
 		OrganizationModule,
+		// Goal #7 W41：知禾 Agent 提案生命周期（在 app.module.ts 唯一注册）
+		ProposalModule,
 		// AI 助手（ai-assistant 技术方案 §5.1）：ReAct agent 对话，唯一注册点
 		AiModule,
 	],

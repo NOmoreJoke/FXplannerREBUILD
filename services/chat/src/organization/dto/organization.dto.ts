@@ -102,6 +102,9 @@ export class OrganizationCurrentDto {
 	})
 	ledgerStartedAt!: string | null;
 
+	@ApiProperty({ description: "当前组织 ACTIVE 成员数（Solo-First / Team-on-Demand 判定真源）", type: Number })
+	memberCount!: number;
+
 	@ApiProperty({ description: "组织数据请求锁状态", type: OrganizationLockDto })
 	dataRequestLock!: OrganizationLockDto;
 }

@@ -106,6 +106,10 @@ const schema = z
 		AI_E2E_FAKE_STREAM: z.enum(["true", "false"]).default("false"),
 		// 假流式帧间隔（ms），供 E2E 流式断言采样
 		AI_E2E_FAKE_INTERVAL_MS: z.coerce.number().int().nonnegative().default(30),
+
+		// ── 知禾 Agent 提案生命周期（Goal #7 W41；技术方案 §2.1）──
+		AGENT_PROPOSAL_TTL_HOURS: z.coerce.number().int().positive().default(24),
+		AGENT_PROPOSAL_ACTIVE_LIMIT: z.coerce.number().int().positive().default(20),
 	})
 	.refine((values) => values.OTP_CODE_SECRET !== values.JWT_SECRET, {
 		message: "OTP_CODE_SECRET 不得复用 JWT_SECRET",
