@@ -318,6 +318,7 @@ export function extractSlotsFromProposal(
 	const input = isRecord(proposal.inputPayload) ? proposal.inputPayload : {};
 	const planObj = isRecord(preview.plan) ? preview.plan : preview;
 	const adjustObj = isRecord(preview.adjustPreview) ? preview.adjustPreview : {};
+	const adjustAfter = isRecord(adjustObj.after) ? adjustObj.after : {};
 	const capsObj = isRecord(preview.caps)
 		? preview.caps
 		: isRecord(adjustObj.caps)
@@ -333,33 +334,33 @@ export function extractSlotsFromProposal(
 	const pairs: Array<[string, unknown, string]> = [
 		[
 			"target",
-			planObj.targetAmount ??
-				adjustObj.afterTargetAmount ??
+			adjustAfter.targetAmount ??
+				planObj.targetAmount ??
 				input.targetAmount ??
 				input.newTargetAmount,
 			ccy,
 		],
 		[
 			"allocated",
-			planObj.allocatedAmount ??
-				adjustObj.afterAllocAmount ??
+			adjustAfter.allocAmount ??
+				planObj.allocatedAmount ??
 				input.allocatedAmount ??
 				input.newAllocAmount,
 			ccy,
 		],
 		[
 			"gap",
-			planObj.gap ?? adjustObj.afterGap,
+			adjustAfter.gap ?? planObj.gap,
 			ccy,
 		],
 		[
 			"latest_prep",
-			planObj.latestPrepDate ?? adjustObj.latestPrepDate,
+			adjustObj.newLatestPrepDate ?? planObj.latestPrepDate,
 			"ISO_DATE",
 		],
 		[
 			"max_allocatable",
-			capsObj.maxAllocatable,
+			capsObj.limit ?? capsObj.maxAllocatable,
 			ccy,
 		],
 	];

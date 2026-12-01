@@ -157,6 +157,85 @@ const BLOCKING_TOOL_ERROR_MAP: Record<string, ShortCircuitReason> = {
 	ACCOUNT_PENDING_DELETION: "LOCKED_OR_DISABLED",
 };
 
+function synthesizeStageSignalForToolError(
+	errorCode: string,
+	rawMessage: string | null,
+): StageSignalPayload | null {
+	if (errorCode === "PERMISSION_DENIED") {
+		return {
+			state: "noperm",
+			code: "PERMISSION_DENIED",
+			message:
+				rawMessage && rawMessage.includes("没有任何变化")
+					? rawMessage
+					: "当前账号在当前工作区没有创建或调整换汇预演单的操作权限，你的账本没有任何变化。",
+			meta: { safeRedirect: "/plans" },
+		};
+	}
+	if (errorCode === "AI_ORG_TOOLS_DISABLED") {
+		return {
+			state: "org_tools_disabled",
+			code: "AI_ORG_TOOLS_DISABLED",
+			message: "账本协作工具当前暂未开启，无法起草预演单，你的账本没有任何变化。",
+			meta: { safeRedirect: "/plans" },
+		};
+	}
+	if (errorCode === "ONBOARDING_NOT_COMPLETED") {
+		return {
+			state: "onboarding_required",
+			code: "ONBOARDING_NOT_COMPLETED",
+			message: "当前尚未完成首次建账，暂时无法试算换汇预演单，请先完成建账。",
+			meta: { safeRedirect: "/onboarding" },
+		};
+	}
+	if (errorCode === "PROPOSAL_ACTIVE_LIMIT_EXCEEDED") {
+		return {
+			state: "limit",
+			code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+			message: "当前待确认预演单已达 20 张上限，请先确认或收起旧预演单后再起草，你的账本没有任何变化。",
+			meta: { limit: 20 },
+		};
+	}
+	if (
+		errorCode === "ORGANIZATION_DATA_LOCKED" ||
+		errorCode === "ACCOUNT_PENDING_DELETION"
+	) {
+		return {
+			state: "noperm",
+			code: errorCode,
+			message:
+				rawMessage && rawMessage.includes("没有任何变化")
+					? rawMessage
+					: "当前工作区或账号处于锁定处理期间，无法起草或变更方案，你的账本没有任何变化。",
+			meta: { safeRedirect: "/data-requests" },
+		};
+	}
+	return null;
+}
+
+function tryParseToolErrorPayload(rawContent: string): {
+	errorCode: string | null;
+	message: string | null;
+} {
+	try {
+		const parsed = JSON.parse(rawContent) as unknown;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			return { errorCode: null, message: null };
+		}
+		const rec = parsed as Record<string, unknown>;
+		const errorCode =
+			typeof rec.error === "string"
+				? rec.error
+				: typeof rec.code === "string"
+					? rec.code
+					: null;
+		const message = typeof rec.message === "string" ? rec.message : null;
+		return { errorCode, message };
+	} catch {
+		return { errorCode: null, message: null };
+	}
+}
+
 async function invokeModelViaStream(
 	model: {
 		stream: (
@@ -424,6 +503,32 @@ export async function runZhiheGraph(
 								: "PERMISSION_DENIED";
 						break;
 					}
+
+					// R2-1：如果本轮任何 propose_plan_* 工具在 tool-guard 被拒绝，立即合成 stageSignal 并中断循环（不再二次调 LLM）
+					let proposeBlockedThisTurn = false;
+					for (const tm of toolMessages) {
+						if (!String(tm.name ?? "").startsWith("propose_plan_")) continue;
+						const parsedErr = tryParseToolErrorPayload(String(tm.content));
+						if (parsedErr.errorCode && parsedErr.errorCode in BLOCKING_TOOL_ERROR_MAP) {
+							blockingReasonFromTool =
+								BLOCKING_TOOL_ERROR_MAP[parsedErr.errorCode] ?? "PERMISSION_DENIED";
+							if (!midArtifacts?.stageSignal) {
+								const synthesized = synthesizeStageSignalForToolError(
+									parsedErr.errorCode,
+									parsedErr.message,
+								);
+								if (synthesized) {
+									gateStageSignal = synthesized;
+									params.callbacks?.onStageSignal?.(synthesized);
+								}
+							}
+							proposeBlockedThisTurn = true;
+							break;
+						}
+					}
+					if (proposeBlockedThisTurn) {
+						break;
+					}
 				}
 			} catch (error) {
 				if (params.signal.aborted) {
@@ -442,6 +547,7 @@ export async function runZhiheGraph(
 				legacyDraft: null,
 				stageSignal: gateStageSignal,
 			};
+			const resolvedStageSignal = artifacts.stageSignal ?? gateStageSignal;
 
 			const ledgerRevisions =
 				newToolOutputs.length > 0 ? await readOrgLedgerRevisions() : {};
@@ -466,7 +572,7 @@ export async function runZhiheGraph(
 					const mapped = BLOCKING_TOOL_ERROR_MAP[errorCode] ?? null;
 					// 只有 propose_* 触发阻断或产生了 stageSignal 才整轮短路走确定性模板
 					if (
-						artifacts.stageSignal !== null ||
+						resolvedStageSignal !== null ||
 						out.toolName.startsWith("propose_plan_")
 					) {
 						blockingReasonFromTool = mapped;
@@ -511,7 +617,7 @@ export async function runZhiheGraph(
 				state: "done",
 			});
 
-			const finalStageSignal = artifacts.stageSignal;
+			const finalStageSignal = resolvedStageSignal;
 			const isShortCircuitBlocked =
 				blockingReasonFromTool !== null || finalStageSignal !== null;
 

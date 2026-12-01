@@ -99,4 +99,72 @@ describe("ResolvedSlot 冻结快照属性测试", () => {
 			{ numRuns: 50 },
 		);
 	});
+
+	it("R2-2：PLAN_ADJUST 真实 AdjustPreviewResultDto 结构（after / newLatestPrepDate / caps.limit）全槽位准确抽取", () => {
+		const adjustProposal = {
+			id: "prop_adj_real",
+			organizationId: "org_1",
+			kind: "PLAN_ADJUST",
+			status: "PENDING",
+			inputPayload: {
+				planId: "plan_1",
+				newTargetAmount: "200000",
+			},
+			previewSnapshot: {
+				kind: "PLAN_ADJUST",
+				planId: "plan_1",
+				planName: "东京差旅计划",
+				targetCurrency: "JPY",
+				expectUseDate: "2027-02-15T00:00:00.000Z",
+				planStatus: "ACTIVE",
+				adjustPreview: {
+					valid: true,
+					reopen: false,
+					caps: {
+						limit: "50000.0000",
+						unallocatedBalance: "10000.0000",
+						stillNeeded: "200000.0000",
+					},
+					impact: {
+						releasedAmount: "0.0000",
+						newGap: "180000.0000",
+						newSchedule: [],
+						scheduleDropped: false,
+					},
+					before: {
+						targetAmount: "150000.0000",
+						allocAmount: "20000.0000",
+						usedAmount: "0.0000",
+						remainingAllocation: "20000.0000",
+						gap: "130000.0000",
+						pacePreference: "balanced",
+						prepLeadDays: 3,
+						planStartDate: null,
+					},
+					after: {
+						targetAmount: "200000.0000",
+						allocAmount: "20000.0000",
+						usedAmount: "0.0000",
+						remainingAllocation: "20000.0000",
+						gap: "180000.0000",
+						pacePreference: "balanced",
+						prepLeadDays: 3,
+						planStartDate: null,
+					},
+					newLatestPrepDate: "2027-02-10T00:00:00.000Z",
+				},
+			},
+			baseRevisions: { JPY: "17" },
+			createdAt: "2026-12-01T00:00:00.000Z",
+		} as unknown as ProposalViewDto;
+
+		const slots = extractSlotsFromProposal(adjustProposal, "propose_plan_adjust");
+		expect(slots["prop.prop_adj_real.target"]?.value).toBe("200000.0000");
+		expect(slots["prop.prop_adj_real.allocated"]?.value).toBe("20000.0000");
+		expect(slots["prop.prop_adj_real.gap"]?.value).toBe("180000.0000");
+		expect(slots["prop.prop_adj_real.latest_prep"]?.value).toBe(
+			"2027-02-10T00:00:00.000Z",
+		);
+		expect(slots["prop.prop_adj_real.max_allocatable"]?.value).toBe("50000.0000");
+	});
 });

@@ -893,7 +893,7 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 				}),
 			},
 			{
-				message: new AIMessage("已起草计划调整预演单，确认后生效。"),
+				message: new AIMessage("已起草调整预演单，新目标金额 200000 JPY，确认后生效。"),
 			},
 		];
 
@@ -912,7 +912,26 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 		const adjustFrames = parseSse(adjustSse.text);
 		const adjustPropFrame = adjustFrames.find((f) => f.event === "proposal");
 		expect(adjustPropFrame).toBeDefined();
-		expect((adjustPropFrame!.data as { kind: string }).kind).toBe("PLAN_ADJUST");
+		const adjustPropData = adjustPropFrame!.data as { id: string; kind: string };
+		expect(adjustPropData.kind).toBe("PLAN_ADJUST");
+		// R2-3：工具回传模型的最小投影绝不泄露 organizationId / createdById / 裸 planName
+		const adjustToolMsg = String(
+			scriptHolder.shared.captured[1]!
+				.find((m) => m.getType() === "tool")!
+				.content,
+		);
+		expect(adjustToolMsg).toContain("untrustedPlanName");
+		expect(adjustToolMsg).not.toContain('"organizationId"');
+		expect(adjustToolMsg).not.toContain('"createdById"');
+		expect(adjustToolMsg).not.toContain('"planName"');
+
+		// R2-2：adjust 助手消息应抽取真实 after.targetAmount 写入 resolvedSlots
+		const adjustDoneMsg = adjustFrames.at(-1)!.data.assistantMessage as {
+			resolvedSlots: Record<string, { value: string }> | null;
+		};
+		expect(adjustDoneMsg.resolvedSlots?.[`prop.${adjustPropData.id}.target`]?.value).toBe(
+			"200000.0000",
+		);
 		// I-6(b)：确认前 Plan 目标金额严格保持 150000.0000，未被提前改写
 		const planBeforeAdjustConfirm = await prisma.plan.findUniqueOrThrow({
 			where: { id: newPlanId },
@@ -1027,15 +1046,26 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 				.assistantMessage.content,
 		).toContain("没有任何变化");
 
-		const recentDeniedAudits = await prisma.auditLog.findMany({
+		const viewerGateAudit = await prisma.auditLog.findFirst({
 			where: {
 				organizationId: orgA.orgId,
+				actorUserId: viewer.userId,
 				actorType: "AGENT",
+				action: "agent.gate.noperm",
 				result: "DENIED",
-				action: { in: ["agent.gate.noperm", "agent.gate.high_risk_blocked"] },
 			},
 		});
-		expect(recentDeniedAudits.length).toBeGreaterThanOrEqual(2);
+		expect(viewerGateAudit).not.toBeNull();
+		const hrGateAudit = await prisma.auditLog.findFirst({
+			where: {
+				organizationId: orgA.orgId,
+				actorUserId: orgA.owner.userId,
+				actorType: "AGENT",
+				action: "agent.gate.high_risk_blocked",
+				result: "DENIED",
+			},
+		});
+		expect(hrGateAudit).not.toBeNull();
 		expect(
 			await prisma.auditLog.count({
 				where: {
@@ -1045,6 +1075,52 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 				},
 			}),
 		).toBeGreaterThanOrEqual(gateAuditCountBefore + 2);
+
+		// C. R2-1：VIEWER 无 explicitIntent 自由对话触发 propose_plan_create → tool-guard 实时拒绝 → 立即发 stage_signal(noperm) 且仅 1 次 LLM 调用
+		scriptHolder.shared = { i: 0, captured: [] };
+		scriptHolder.steps = [
+			{
+				message: new AIMessage({
+					content: "",
+					tool_calls: [
+						{
+							id: "viewer-free-prop",
+							name: "propose_plan_create",
+							args: {
+								targetCurrency: "USD",
+								targetAmount: "5000",
+								expectUseDate: futureDate(30),
+							},
+						},
+					],
+				}),
+			},
+			{
+				message: new AIMessage("不应产生第二次合成 LLM 调用"),
+			},
+		];
+		const viewerFreeRes = await request(app.getHttpServer())
+			.post("/api/ai/conversations")
+			.set(orgHeaders(viewer, orgA.orgId))
+			.send({
+				content: "帮我建一个 5000 USD 计划",
+			})
+			.expect(200);
+		expect(scriptHolder.shared.captured).toHaveLength(1);
+		const viewerFreeFrames = parseSse(viewerFreeRes.text);
+		expect(
+			viewerFreeFrames.some(
+				(f) =>
+					f.event === "stage_signal" &&
+					(f.data as { state?: string; code?: string }).state === "noperm" &&
+					(f.data as { code?: string }).code === "PERMISSION_DENIED",
+			),
+		).toBe(true);
+		const viewerFreeText = (
+			viewerFreeFrames.at(-1)!.data as { assistantMessage: { content: string } }
+		).assistantMessage.content;
+		expect(viewerFreeText).toContain("权限");
+		expect(viewerFreeText).toContain("没有任何变化");
 
 		expect(
 			await prisma.agentProposal.count({ where: { organizationId: orgA.orgId } }),

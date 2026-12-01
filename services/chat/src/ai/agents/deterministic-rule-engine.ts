@@ -180,10 +180,7 @@ export function evaluateDeterministicRuleEngine(
 		const numToken = numMatch?.[0];
 		if (!numToken) continue;
 		const dup = candidateTokens.some(
-			(c) =>
-				c.numToken === numToken &&
-				Math.abs(full.length - c.full.length) >= 0 &&
-				(c.full.includes(full) || full.includes(c.full)),
+			(c) => c.numToken === numToken && (c.full.includes(full) || full.includes(c.full)),
 		);
 		if (!dup) {
 			candidateTokens.push({ full, numToken });
