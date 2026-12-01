@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
 import { AccountService } from "../account/account.service";
 import { AuditService } from "../audit/audit.service";
 import type { ActorContext } from "../authorization/authorization.types";
@@ -22,6 +22,7 @@ import {
 	createToolCallbackHub,
 	runZhiheGraph,
 	type SpecialistToolMap,
+	type WorkspaceAnchorPayload,
 } from "./agents/zhihe-graph";
 import type {
 	ActiveProposalSummary,
@@ -66,7 +67,7 @@ export type AgentFrame =
 			usage: { inputTokens: number; outputTokens: number };
 			/** 本条回复实际使用的白名单 key（服务端 resolve 权威值，ai-model-whitelist §4.2） */
 			model: string;
-			/** 本轮由 draft_fx_plan 生成的未保存计划草稿（向后兼容旧版，无草稿为 null） */
+			/** 本轮由 draft_fx_plan 或兼容模式生成的未保存计划草稿（无草稿为 null） */
 			planDraft?: AiPlanDraftDto | null;
 			/** 永久冻结的确定性事实槽位（W42） */
 			resolvedSlots?: Record<string, ResolvedSlot>;
@@ -93,7 +94,8 @@ const STREAM_TOKEN_SLICE_SIZE = 8;
 
 /**
  * 知禾多智能体编排服务（W42 升级，agent-设计规格.md §2–§6）：
- * - 注入 Layer 2 运行时环境锚（OrganizationSettings + memberCount）与 Layer 3 工作区锚；
+ * - 先在门控前仅读取轻量 memberCount，门控放行后再按需加载偏好、页面锚与活跃提案（Nit-1）；
+ * - ActiveProposalSummary 严格限 6 个非自由文本安全字段（I-4），杜绝自由文本无标志进上下文；
  * - 通过 LangGraph ZhiheGraph 执行 PreDispatchGate → IntentRouter → Specialist → Synthesizer → RuleEngine；
  * - 遵循 D-A1「进度实时流式 + 正文先检后吐」，全部工具仍经 tool-guard 实时校验与写 AuditLog。
  */
@@ -113,33 +115,23 @@ export class AiAgentService {
 		@Inject(PlanService) private readonly planService: PlanService,
 		@Inject(ReportService) private readonly reportService: ReportService,
 		@Inject(ReminderService) private readonly reminderService: ReminderService,
-		@Optional()
-		@Inject(ProposalService)
-		private readonly proposalService?: ProposalService,
+		@Inject(ProposalService) private readonly proposalService: ProposalService,
 	) {}
 
-	private async loadRuntimeContext(params: StreamReplyParams): Promise<{
-		memberCount: number;
-		baseCurrency: string | null;
-		prepPreference: string | null;
-		onboardingCompleted: boolean;
-		pageContext: PageContextSummary | null;
-		activeProposalsSummary: ActiveProposalSummary[];
-	}> {
-		const [preferences, memberCount] = await Promise.all([
-			resolveOrganizationPreferences(
+	private async loadWorkspaceAnchors(
+		params: StreamReplyParams,
+	): Promise<WorkspaceAnchorPayload> {
+		let preferences = null;
+		try {
+			preferences = await resolveOrganizationPreferences(
 				this.prisma,
 				params.actor.organizationId,
-			).catch(() => null),
-			this.prisma.membership
-				.count({
-					where: {
-						organizationId: params.actor.organizationId,
-						status: "ACTIVE",
-					},
-				})
-				.catch(() => 1),
-		]);
+			);
+		} catch (error) {
+			this.logger.warn(
+				`加载组织偏好失败 org=${params.actor.organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 
 		let pageContext: PageContextSummary | null = null;
 		if (params.pageContextType && params.pageContextId?.trim()) {
@@ -195,48 +187,46 @@ export class AiAgentService {
 		}
 
 		let activeProposalsSummary: ActiveProposalSummary[] = [];
-		if (this.proposalService) {
-			try {
-				const list = await this.proposalService.list(params.actor, {
-					conversationId: params.conversationId,
-					limit: 10,
+		try {
+			const list = await this.proposalService.list(params.actor, {
+				conversationId: params.conversationId,
+				limit: 10,
+			});
+			activeProposalsSummary = list.items
+				.filter((item) => item.status === "PENDING" || item.status === "STALE")
+				.slice(0, 3)
+				.map((item) => {
+					const payloadRec = item.inputPayload as Record<string, unknown>;
+					const previewRec = item.previewSnapshot as Record<string, unknown>;
+					const nestedPlan =
+						typeof previewRec.plan === "object" && previewRec.plan !== null
+							? (previewRec.plan as Record<string, unknown>)
+							: null;
+					return {
+						id: item.id,
+						kind: item.kind,
+						status: item.status,
+						currencyCode: String(
+							nestedPlan?.targetCurrency ??
+								previewRec.targetCurrency ??
+								payloadRec.targetCurrency ??
+								"",
+						),
+						targetAmount: String(
+							payloadRec.targetAmount ?? payloadRec.newTargetAmount ?? "",
+						),
+						supersedeKey: item.supersedeKey ?? null,
+						updatedAt: item.createdAt,
+					};
 				});
-				activeProposalsSummary = list.items
-					.filter((item) => item.status === "PENDING" || item.status === "STALE")
-					.slice(0, 3)
-					.map((item) => {
-						const payloadRec = item.inputPayload as Record<string, unknown>;
-						const previewPlan =
-							typeof item.previewSnapshot === "object" &&
-							item.previewSnapshot !== null &&
-							"plan" in item.previewSnapshot &&
-							typeof (item.previewSnapshot as Record<string, unknown>).plan ===
-								"object"
-								? ((item.previewSnapshot as Record<string, unknown>)
-										.plan as Record<string, unknown>)
-								: null;
-						return {
-							id: item.id,
-							kind: item.kind,
-							status: item.status,
-							currencyCode: String(
-								previewPlan?.targetCurrency ?? payloadRec.targetCurrency ?? "",
-							),
-							targetAmount: String(
-								payloadRec.targetAmount ?? payloadRec.newTargetAmount ?? "",
-							),
-							supersedeKey: item.supersedeKey ?? null,
-							updatedAt: item.createdAt,
-							inputPayload: payloadRec,
-						};
-					});
-			} catch {
-				activeProposalsSummary = [];
-			}
+		} catch (error) {
+			this.logger.warn(
+				`加载会话活跃提案摘要失败 conv=${params.conversationId}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			activeProposalsSummary = [];
 		}
 
 		return {
-			memberCount: Math.max(1, memberCount),
 			baseCurrency: preferences?.baseCurrency ?? null,
 			prepPreference: preferences?.prepPreference ?? null,
 			onboardingCompleted: preferences !== null,
@@ -302,36 +292,37 @@ export class AiAgentService {
 			agentRunId: params.agentRunId,
 			onDraft: hub.captureLegacyDraft,
 		});
+		const proposeCreateTool = createProposePlanCreateTool({
+			proposalService: this.proposalService,
+			guard,
+			conversationId: params.conversationId,
+			agentRunId: params.agentRunId,
+			requestId: params.requestId,
+			callbacks: {
+				onProposal: hub.captureProposal,
+				onStageSignal: hub.captureStageSignal,
+				onLegacyDraft: hub.captureLegacyDraft,
+			},
+		});
+		const proposeAdjustTool = createProposePlanAdjustTool({
+			proposalService: this.proposalService,
+			planService: this.planService,
+			guard,
+			conversationId: params.conversationId,
+			agentRunId: params.agentRunId,
+			requestId: params.requestId,
+			callbacks: {
+				onProposal: hub.captureProposal,
+				onStageSignal: hub.captureStageSignal,
+			},
+		});
 
-		const planProposalTools = this.proposalService
-			? [
-					createProposePlanCreateTool({
-						proposalService: this.proposalService,
-						guard,
-						conversationId: params.conversationId,
-						agentRunId: params.agentRunId,
-						requestId: params.requestId,
-						callbacks: {
-							onProposal: hub.captureProposal,
-							onStageSignal: hub.captureStageSignal,
-						},
-					}),
-					createProposePlanAdjustTool({
-						proposalService: this.proposalService,
-						planService: this.planService,
-						guard,
-						conversationId: params.conversationId,
-						agentRunId: params.agentRunId,
-						requestId: params.requestId,
-						callbacks: {
-							onProposal: hub.captureProposal,
-							onStageSignal: hub.captureStageSignal,
-						},
-					}),
-					draftPlanTool,
-					planExposureTool,
-				]
-			: [draftPlanTool, planExposureTool];
+		const planProposalTools = [
+			proposeCreateTool,
+			proposeAdjustTool,
+			draftPlanTool,
+			planExposureTool,
+		];
 
 		const specialistTools: SpecialistToolMap = {
 			market: [rateTool],
@@ -350,10 +341,28 @@ export class AiAgentService {
 			planExposureTool,
 			planCostTool,
 			upcomingActionsTool,
-			...planProposalTools.filter((t) => t !== planExposureTool),
+			proposeCreateTool,
+			proposeAdjustTool,
+			draftPlanTool,
 		];
 
-		const runtime = await this.loadRuntimeContext(params);
+		let memberCount = 1;
+		try {
+			memberCount = Math.max(
+				1,
+				await this.prisma.membership.count({
+					where: {
+						organizationId: params.actor.organizationId,
+						status: "ACTIVE",
+					},
+				}),
+			);
+		} catch (error) {
+			this.logger.warn(
+				`查询组织活跃成员数失败 org=${params.actor.organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+
 		const normalizedHistory: ZhiheHistoryMessage[] = params.history.map((m) => ({
 			role: m.role === "assistant" ? "assistant" : "user",
 			content: m.content,
@@ -372,19 +381,20 @@ export class AiAgentService {
 			specialistTools,
 			allTools,
 			getCapturedArtifacts: hub.getCaptured,
+			loadWorkspaceAnchors: () => this.loadWorkspaceAnchors(params),
 			initialState: {
 				actor: params.actor,
 				conversationId: params.conversationId,
 				agentRunId: params.agentRunId,
 				requestId: params.requestId,
-				memberCount: runtime.memberCount,
-				baseCurrency: runtime.baseCurrency,
-				prepPreference: runtime.prepPreference,
-				onboardingCompleted: runtime.onboardingCompleted,
+				memberCount,
+				baseCurrency: null,
+				prepPreference: null,
+				onboardingCompleted: true,
 				orgToolsEnabled: this.config.orgToolsEnabled,
-				pageContext: runtime.pageContext,
+				pageContext: null,
 				explicitIntent: params.explicitIntent ?? null,
-				activeProposalsSummary: runtime.activeProposalsSummary,
+				activeProposalsSummary: [],
 				historyMessages: normalizedHistory,
 				userContent: params.userContent,
 			},

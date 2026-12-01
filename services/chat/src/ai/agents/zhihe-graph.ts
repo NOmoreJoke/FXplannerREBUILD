@@ -30,7 +30,10 @@ import {
 } from "./slot-extractor";
 import {
 	ZhiheGraphAnnotation,
+	type ActiveProposalSummary,
+	type PageContextSummary,
 	type ResolvedSlot,
+	type ShortCircuitReason,
 	type SpecialistFinding,
 	type SpecialistId,
 	type StageSignalPayload,
@@ -41,7 +44,7 @@ import {
 
 /**
  * 知禾多智能体 LangGraph 编排核心（agent-设计规格.md §2 & §6）：
- * - 图拓扑：preDispatchGate → intentRouter → specialistExec → synthesize → ruleEngine → [rewrite(≤1次) | factualFallback]
+ * - 图拓扑：preDispatchGate → intentRouter → specialistExec → [factualFallback | synthesize] → ruleEngine → [rewrite(≤1次) | factualFallback]
  * - 硬边界：专员数 ≤ 2、子图 ≤ 4 轮（等价 recursionLimit=8）、主图 recursionLimit = 20、重写 ≤ 1 次
  * - 流式纪律（D-A1）：step/tool/proposal/stage_signal 实时发出；正文全文过检后再切片下发 token
  */
@@ -66,6 +69,14 @@ export interface CapturedToolArtifacts {
 	stageSignal: StageSignalPayload | null;
 }
 
+export interface WorkspaceAnchorPayload {
+	baseCurrency: string | null;
+	prepPreference: string | null;
+	onboardingCompleted: boolean;
+	pageContext: PageContextSummary | null;
+	activeProposalsSummary: ActiveProposalSummary[];
+}
+
 export interface RunZhiheGraphParams {
 	llm: BaseChatModel;
 	prisma: Pick<PrismaService, "membership" | "ledgerRevision">;
@@ -75,6 +86,7 @@ export interface RunZhiheGraphParams {
 	specialistTools: SpecialistToolMap;
 	allTools: readonly StructuredToolInterface[];
 	getCapturedArtifacts?: () => CapturedToolArtifacts;
+	loadWorkspaceAnchors?: () => Promise<WorkspaceAnchorPayload>;
 	initialState: Omit<
 		ZhiheGraphState,
 		| "routedSpecialists"
@@ -105,7 +117,7 @@ export interface ZhiheGraphRunOutput {
 	stageSignal: StageSignalPayload | null;
 	usedFactualFallback: boolean;
 	usage: { inputTokens: number; outputTokens: number };
-	shortCircuitReason: ZhiheGraphState["shortCircuitReason"];
+	shortCircuitReason: ShortCircuitReason;
 }
 
 function extractMessageText(message: BaseMessage | undefined): string {
@@ -135,6 +147,15 @@ interface StreamModelResult {
 	toolCalls: ToolCallEntry[];
 	aiMessage: AIMessage;
 }
+
+const BLOCKING_TOOL_ERROR_MAP: Record<string, ShortCircuitReason> = {
+	PROPOSAL_ACTIVE_LIMIT_EXCEEDED: "LIMIT_EXCEEDED",
+	ONBOARDING_NOT_COMPLETED: "PERMISSION_DENIED",
+	PERMISSION_DENIED: "PERMISSION_DENIED",
+	AI_ORG_TOOLS_DISABLED: "LOCKED_OR_DISABLED",
+	ORGANIZATION_DATA_LOCKED: "LOCKED_OR_DISABLED",
+	ACCOUNT_PENDING_DELETION: "LOCKED_OR_DISABLED",
+};
 
 async function invokeModelViaStream(
 	model: {
@@ -220,7 +241,10 @@ export async function runZhiheGraph(
 				map[row.currencyCode] = row.revision.toString();
 			}
 			return map;
-		} catch {
+		} catch (error) {
+			params.logger?.warn(
+				`读取 LedgerRevision 失败: ${error instanceof Error ? error.message : String(error)}`,
+			);
 			return {};
 		}
 	};
@@ -257,6 +281,17 @@ export async function runZhiheGraph(
 					shortCircuitReason: gate.shortCircuitReason,
 					stageSignal: gate.stageSignal,
 					usedFactualFallback: true,
+				};
+			}
+			if (params.loadWorkspaceAnchors) {
+				const anchors = await params.loadWorkspaceAnchors();
+				return {
+					shortCircuitReason: null,
+					baseCurrency: anchors.baseCurrency,
+					prepPreference: anchors.prepPreference,
+					onboardingCompleted: anchors.onboardingCompleted,
+					pageContext: anchors.pageContext,
+					activeProposalsSummary: anchors.activeProposalsSummary,
 				};
 			}
 			return { shortCircuitReason: null };
@@ -306,7 +341,7 @@ export async function runZhiheGraph(
 			const newToolOutputs: Array<{ toolName: string; content: string }> = [];
 			const findings: SpecialistFinding[] = [];
 			const slotRegistry: Record<string, ResolvedSlot> = {};
-			let hasBlockingSignal = false;
+			let blockingReasonFromTool: ShortCircuitReason = null;
 
 			try {
 				for (let turn = 0; turn < SPECIALIST_MAX_TURNS; turn += 1) {
@@ -383,7 +418,10 @@ export async function runZhiheGraph(
 						(midArtifacts.stageSignal.state === "limit" ||
 							midArtifacts.stageSignal.state === "onboarding_required")
 					) {
-						hasBlockingSignal = true;
+						blockingReasonFromTool =
+							midArtifacts.stageSignal.state === "limit"
+								? "LIMIT_EXCEEDED"
+								: "PERMISSION_DENIED";
 						break;
 					}
 				}
@@ -424,14 +462,15 @@ export async function runZhiheGraph(
 						: typeof parsedJson.code === "string"
 							? parsedJson.code
 							: undefined;
-				if (
-					errorCode === "PROPOSAL_ACTIVE_LIMIT_EXCEEDED" ||
-					errorCode === "ONBOARDING_NOT_COMPLETED" ||
-					errorCode === "ORGANIZATION_DATA_LOCKED" ||
-					errorCode === "ACCOUNT_PENDING_DELETION" ||
-					errorCode === "AI_ORG_TOOLS_DISABLED"
-				) {
-					hasBlockingSignal = true;
+				if (errorCode && errorCode in BLOCKING_TOOL_ERROR_MAP) {
+					const mapped = BLOCKING_TOOL_ERROR_MAP[errorCode] ?? null;
+					// 只有 propose_* 触发阻断或产生了 stageSignal 才整轮短路走确定性模板
+					if (
+						artifacts.stageSignal !== null ||
+						out.toolName.startsWith("propose_plan_")
+					) {
+						blockingReasonFromTool = mapped;
+					}
 				}
 
 				findings.push({
@@ -472,15 +511,21 @@ export async function runZhiheGraph(
 				state: "done",
 			});
 
+			const finalStageSignal = artifacts.stageSignal;
+			const isShortCircuitBlocked =
+				blockingReasonFromTool !== null || finalStageSignal !== null;
+
 			return {
 				slotRegistry,
 				specialistFindings: findings,
 				createdProposal: artifacts.proposal,
 				legacyDraft: artifacts.legacyDraft,
-				stageSignal: artifacts.stageSignal,
-				draftReply: hasBlockingSignal ? "" : lastAiText,
+				stageSignal: finalStageSignal,
+				draftReply: isShortCircuitBlocked ? "" : lastAiText,
 				shortCircuitReason:
-					artifacts.stageSignal?.state === "limit" ? "LIMIT_EXCEEDED" : null,
+					blockingReasonFromTool ??
+					(finalStageSignal?.state === "limit" ? "LIMIT_EXCEEDED" : null),
+				usedFactualFallback: isShortCircuitBlocked,
 			};
 		})
 		.addNode("synthesize", async (state) => {
@@ -494,11 +539,7 @@ export async function runZhiheGraph(
 				return { draftReply: "", usedFactualFallback: true };
 			}
 
-			if (
-				specialistEmptyNoToolTurn ||
-				state.draftReply.trim().length > 0 ||
-				state.stageSignal
-			) {
+			if (specialistEmptyNoToolTurn || state.draftReply.trim().length > 0) {
 				return { draftReply: state.draftReply };
 			}
 
@@ -613,7 +654,11 @@ export async function runZhiheGraph(
 			state.shortCircuitReason ? "factualFallback" : "intentRouter",
 		)
 		.addEdge("intentRouter", "specialistExec")
-		.addEdge("specialistExec", "synthesize")
+		.addConditionalEdges("specialistExec", (state) =>
+			state.usedFactualFallback || state.shortCircuitReason !== null
+				? "factualFallback"
+				: "synthesize",
+		)
 		.addEdge("synthesize", "ruleEngine")
 		.addConditionalEdges("ruleEngine", (state) => {
 			if (state.usedFactualFallback) {

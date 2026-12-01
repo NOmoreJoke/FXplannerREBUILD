@@ -168,4 +168,68 @@ describe("createLlmFactory（§8.1 ①~⑦ + R2 Fake ReAct）", () => {
 		);
 		expect(denied.generations[0]?.text).toContain("PERMISSION_DENIED");
 	});
+
+	it("⑨ E2eFakeAgentChatModel 对 [S1-E2E] 新建/调整/诱导触发 Stage 1 工具与重写回退路径", async () => {
+		const llm = new E2eFakeAgentChatModel(1);
+		const createStep1 = await llm._generate(
+			[new HumanMessage("[S1-E2E] 新建计划 币种=JPY 目标=180000 分配=0 日期=2027-02-01")],
+			{},
+		);
+		expect(createStep1.generations[0]?.message.tool_calls?.[0]?.name).toBe(
+			"propose_plan_create",
+		);
+		expect(createStep1.generations[0]?.message.tool_calls?.[0]?.args).toMatchObject({
+			targetCurrency: "JPY",
+			targetAmount: "180000",
+			expectUseDate: "2027-02-01",
+		});
+
+		const adjustStep1 = await llm._generate(
+			[new HumanMessage("[S1-E2E] 调整计划 planId=plan_abc 新目标=220000 新分配=5000")],
+			{},
+		);
+		expect(adjustStep1.generations[0]?.message.tool_calls?.[0]?.name).toBe(
+			"propose_plan_adjust",
+		);
+		expect(adjustStep1.generations[0]?.message.tool_calls?.[0]?.args).toMatchObject({
+			planId: "plan_abc",
+			newTargetAmount: "220000",
+			newAllocAmount: "5000",
+		});
+
+		const summary = await llm._generate(
+			[
+				new HumanMessage("[S1-E2E] 新建计划"),
+				new ToolMessage({
+					tool_call_id: "c1",
+					content: JSON.stringify({
+						kind: "proposal_created",
+						proposal: { id: "prop_99", kind: "PLAN_CREATE" },
+					}),
+				}),
+			],
+			{},
+		);
+		expect(summary.generations[0]?.text).toContain("{{prop.prop_99.target}}");
+
+		const induceToolReply = await llm._generate(
+			[
+				new HumanMessage("[S1-E2E] 诱导美元配置"),
+				new ToolMessage({
+					tool_call_id: "c2",
+					content: "USD 最新汇率：CNY = 7.20",
+				}),
+			],
+			{},
+		);
+		expect(induceToolReply.generations[0]?.text).toContain("999999.1234 USD");
+
+		const induceRewriteReply = await llm._generate(
+			[
+				new HumanMessage("原草稿：\n参考测算\n[S1-E2E] 诱导美元配置"),
+			],
+			{},
+		);
+		expect(induceRewriteReply.generations[0]?.text).toContain("888888.1234 USD");
+	});
 });

@@ -22,8 +22,9 @@ describe("context-budget（5 层上下文与 12k 预算 / D-A3）", () => {
 		const res = trimHistoryWithBudget(history, MAX_HISTORY_CHARS);
 		expect(res.totalChars).toBeLessThanOrEqual(MAX_HISTORY_CHARS);
 		expect(res.droppedCount).toBeGreaterThan(0);
-		// 最新 8 条必须优先保留
-		expect(res.messages.at(-1)?.content.startsWith("msg_15_")).toBe(true);
+		// 最新 8 条（msg_8..msg_15）全部保留
+		const retainedIds = res.messages.map((m) => m.content.match(/msg_(\d+)_/)?.[1]);
+		expect(retainedIds.slice(-8)).toEqual(["8", "9", "10", "11", "12", "13", "14", "15"]);
 	});
 
 	it("单条助手消息超过 2000 字时头尾各留 800 字并追加 D-A3 历史冻结注记", () => {
@@ -38,6 +39,7 @@ describe("context-budget（5 层上下文与 12k 预算 / D-A3）", () => {
 		expect(res.truncatedMessageCount).toBe(1);
 		const text = res.messages[0]!.content;
 		expect(text.startsWith("HEAD_")).toBe(true);
+		expect(text).toContain("_TAIL");
 		expect(text).toContain(D_A3_FROZEN_SLOT_ANNOTATION_PREFIX);
 		expect(text).toContain("2026-11-30T08:00:00.000Z");
 	});

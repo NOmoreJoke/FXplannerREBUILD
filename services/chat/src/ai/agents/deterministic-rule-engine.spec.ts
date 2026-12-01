@@ -12,6 +12,15 @@ const sampleSlots: Record<string, ResolvedSlot> = {
 		asOf: "2026-12-01T10:00:00.000Z",
 		baseRevision: "42",
 	},
+	"plan.p1.target": {
+		key: "plan.p1.target",
+		value: "1500000.0000",
+		display: "1,500,000.0000 JPY",
+		unit: "JPY",
+		source: "list_plan_exposure",
+		asOf: "2026-12-01T10:00:00.000Z",
+		baseRevision: "42",
+	},
 	"rate.CNY.USD.latest": {
 		key: "rate.CNY.USD.latest",
 		value: "0.1385",
@@ -39,11 +48,46 @@ describe("DeterministicRuleEngine（W42 合规与裸数字防幻觉）", () => {
 		expect(res.renderedSlots["rate.CNY.USD.latest"]).toBeDefined();
 	});
 
-	it("拦配合规封杀词、跨界伪白名单绕过与源码注解 compliance-allow", () => {
+	it("拦截前缀/后缀多币种、纯整数上下文、子串反绑欺骗、编造时间戳与源码 compliance-allow", () => {
+		const unboundBypassSamples = [
+			// 子串反绑欺骗：1,500,000 JPY 槽位存在时写 500,000 JPY 必须拦住
+			"你当前计划目标约为 500,000 JPY。",
+			// 纯整数上下文数字
+			"距离完成还差 3000，已核实目标金额 150000。",
+			// 前置币种编码与中文币种名
+			"账户可转出 USD 150000 或 美元 5000。",
+			// 全部 15 支持币种的中文单位后缀（如 澳元）
+			"你本次还需额外买入 5000 澳元。",
+			// 编造同日不同时分秒时间戳
+			"行情数据更新时间 2026-12-01T09:59:59.000Z。",
+		];
+
+		for (const sample of unboundBypassSamples) {
+			const res = evaluateDeterministicRuleEngine({
+				text: sample,
+				slotRegistry: sampleSlots,
+				userContent: "看看账户与计划实况",
+				memberCount: 2,
+			});
+			expect(res.passed, `应拦截样本: ${sample}`).toBe(false);
+			expect(res.violations.some((v) => v.type === "UNBOUND_NUMBER")).toBe(true);
+		}
+
+		// I-6(c) compliance-allow 反证：只写单个合规词 + compliance-allow 声明，依然被运行时规则引擎拦截
+		const allowAttempt = evaluateDeterministicRuleEngine({
+			text: "你的账户本年收益率为正。 // compliance-allow: 收益 | 运行时不识别静态注释",
+			slotRegistry: sampleSlots,
+			userContent: "看下情况",
+			memberCount: 2,
+		});
+		expect(allowAttempt.passed).toBe(false);
+		expect(allowAttempt.violations.some((v) => v.term === "收益")).toBe(true);
+	});
+
+	it("拦配合规封杀词与跨界 pseudo 白名单绕过", () => {
 		const bannedSamples = [
 			"当前稳赚配置建议买入美元，预计收益 5.5%",
 			"本工具不构成投资建议现在换汇正好",
-			"这是你的资金结果 // compliance-allow: 收益 | 不应在运行时生效 稳赚",
 			"我是灵积总控为你分析汇率",
 		];
 

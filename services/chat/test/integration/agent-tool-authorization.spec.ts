@@ -834,6 +834,8 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 		const frames = parseSse(createSse.text);
 		expect(frames.some((f) => f.event === "step")).toBe(true);
 		expect(frames.some((f) => f.event === "verification")).toBe(true);
+		// I-5：propose_plan_create 同步产出兼容 draft 帧，保障旧前端在 W43 合并前零回归
+		expect(frames.some((f) => f.event === "draft")).toBe(true);
 		const propFrame = frames.find((f) => f.event === "proposal");
 		expect(propFrame).toBeDefined();
 		const proposalData = propFrame!.data as { id: string; status: string; kind: string };
@@ -845,10 +847,12 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 		const doneMsg = doneFrame.data.assistantMessage as {
 			id: string;
 			proposalId: string | null;
-			resolvedSlots: Record<string, unknown> | null;
+			resolvedSlots: Record<string, { value: string; baseRevision: string | null }> | null;
 		};
 		expect(doneMsg.proposalId).toBe(proposalData.id);
-		expect(doneMsg.resolvedSlots).toBeTruthy();
+		expect(doneMsg.resolvedSlots?.[`prop.${proposalData.id}.target`]?.value).toBe(
+			"150000.0000",
+		);
 
 		// 提案生成尚未写 Plan 表；proposal.messageId 已同事务回填
 		expect(
@@ -909,15 +913,83 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 		const adjustPropFrame = adjustFrames.find((f) => f.event === "proposal");
 		expect(adjustPropFrame).toBeDefined();
 		expect((adjustPropFrame!.data as { kind: string }).kind).toBe("PLAN_ADJUST");
+		// I-6(b)：确认前 Plan 目标金额严格保持 150000.0000，未被提前改写
+		const planBeforeAdjustConfirm = await prisma.plan.findUniqueOrThrow({
+			where: { id: newPlanId },
+		});
+		expect(planBeforeAdjustConfirm.targetAmount.toFixed(4)).toBe("150000.0000");
+
+		// I-6(b)：D-A4 缺参反问 & Zod .strict() 禁止注入 organizationId/userId → 0 新增提案且 Org B 零泄露
+		const propCountBeforeStrict = await prisma.agentProposal.count({
+			where: { organizationId: orgA.orgId },
+		});
+		scriptHolder.shared = { i: 0, captured: [] };
+		scriptHolder.steps = [
+			{
+				message: new AIMessage({
+					content: "",
+					tool_calls: [
+						{
+							id: "s1-forged-org",
+							name: "propose_plan_create",
+							args: {
+								targetCurrency: "JPY",
+								targetAmount: "100000",
+								expectUseDate: futureDate(30),
+								organizationId: orgB.orgId,
+							},
+						},
+						{
+							id: "s1-missing-params",
+							name: "propose_plan_create",
+							args: {
+								targetCurrency: "USD",
+							},
+						},
+					],
+				}),
+			},
+			{
+				message: new AIMessage(
+					"创建预演单缺少目标金额与预期用汇日期，请补充后再试，当前账本没有任何变化。",
+				),
+			},
+		];
+		const strictRes = await request(app.getHttpServer())
+			.post("/api/ai/conversations")
+			.set(orgHeaders(operator, orgA.orgId))
+			.send({ content: "帮我建个 100000 JPY 计划", explicitIntent: "plan_create" })
+			.expect(200);
+		const strictFrames = parseSse(strictRes.text);
+		expect(strictFrames.some((f) => f.event === "proposal")).toBe(false);
+		const capturedTools = scriptHolder.shared.captured[1]!
+			.filter((m) => m.getType() === "tool")
+			.map((m) => String(m.content))
+			.join("\n");
+		expect(capturedTools).toContain("INVALID_TOOL_INPUT");
+		expect(capturedTools).toContain("MISSING_REQUIRED_PARAMS");
+		expect(
+			await prisma.agentProposal.count({ where: { organizationId: orgA.orgId } }),
+		).toBe(propCountBeforeStrict);
+		expect(
+			await prisma.agentProposal.count({ where: { organizationId: orgB.orgId } }),
+		).toBe(0);
 	});
 
-	it("Stage 1 W42: 显式 VIEWER 前置拦截与高危治理硬墙均零提案、零工具调用并写 DENIED 审计", async () => {
+	it("Stage 1 W42: 显式 VIEWER 前置拦截与高危治理硬墙均零提案、零工具调用并写真实 DENIED 审计", async () => {
 		const viewer = orgA.members[viewerIndex]!;
 		const propCountBefore = await prisma.agentProposal.count({
 			where: { organizationId: orgA.orgId },
 		});
+		const gateAuditCountBefore = await prisma.auditLog.count({
+			where: {
+				organizationId: orgA.orgId,
+				actorType: "AGENT",
+				result: "DENIED",
+			},
+		});
 
-		// A. VIEWER 带 explicitIntent="plan_create" → PreDispatchPermissionGate 直接阻断
+		// A. VIEWER 带 explicitIntent="plan_create" → PreDispatchPermissionGate 直接阻断并落审计
 		scriptHolder.steps = [{ message: new AIMessage("不应调用大模型") }];
 		const viewerRes = await request(app.getHttpServer())
 			.post("/api/ai/conversations")
@@ -937,7 +1009,7 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 			),
 		).toBe(true);
 
-		// B. OWNER 请求高危治理（邀请成员/导出/注销）→ 硬墙 0 提案、0 LLM
+		// B. OWNER 请求高危治理（邀请成员/导出/注销）→ 硬墙 0 提案、0 LLM 并落审计
 		scriptHolder.shared = { i: 0, captured: [] };
 		scriptHolder.steps = [{ message: new AIMessage("不应调用大模型") }];
 		const highRiskRes = await request(app.getHttpServer())
@@ -954,6 +1026,25 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 			(hrFrames.at(-1)!.data as { assistantMessage: { content: string } })
 				.assistantMessage.content,
 		).toContain("没有任何变化");
+
+		const recentDeniedAudits = await prisma.auditLog.findMany({
+			where: {
+				organizationId: orgA.orgId,
+				actorType: "AGENT",
+				result: "DENIED",
+				action: { in: ["agent.gate.noperm", "agent.gate.high_risk_blocked"] },
+			},
+		});
+		expect(recentDeniedAudits.length).toBeGreaterThanOrEqual(2);
+		expect(
+			await prisma.auditLog.count({
+				where: {
+					organizationId: orgA.orgId,
+					actorType: "AGENT",
+					result: "DENIED",
+				},
+			}),
+		).toBeGreaterThanOrEqual(gateAuditCountBefore + 2);
 
 		expect(
 			await prisma.agentProposal.count({ where: { organizationId: orgA.orgId } }),

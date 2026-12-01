@@ -176,6 +176,13 @@ describe("ZhiheGraph 编排与安全护栏（W42）", () => {
 		expect(res.stageSignal?.state).toBe("noperm");
 		expect(signals).toHaveLength(1);
 		expect(res.finalReply).toContain("没有任何变化");
+		expect(deps.auditService.recordStandalone).toHaveBeenCalledWith(
+			expect.objectContaining({
+				actorType: "AGENT",
+				action: "agent.gate.noperm",
+				result: "DENIED",
+			}),
+		);
 	});
 
 	it("一次重写通过保留自然文本；二次违规强制回落 LocalFactualTemplate", async () => {
@@ -328,6 +335,149 @@ describe("ZhiheGraph 编排与安全护栏（W42）", () => {
 		expect(res.createdProposal?.id).toBe("prop_da5");
 		expect(res.usedFactualFallback).toBe(true);
 		expect(res.finalReply).toContain("120,000.0000 JPY");
+		expect(res.finalReply).toContain("确认后会留存一条账本变更记录");
+	});
+
+	it("I-2：工具命中 20 张上限等阻断错误时，直接走 LocalFactualTemplate 短路且不再调用合成/重写 LLM", async () => {
+		const deps = createStubDeps("OWNER");
+		const hub = createToolCallbackHub();
+		const limitTool = tool(
+			async () => {
+				hub.captureStageSignal({
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "当前待确认预演单已达 20 张上限，请先清理旧单。",
+					meta: { limit: 20, activeCount: 20 },
+				});
+				return JSON.stringify({
+					error: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "待确认预演单已达 20 张上限。",
+				});
+			},
+			{ name: "propose_plan_create", schema: z.object({}).strict() },
+		);
+
+		const llm = new ScriptedMiniModel([
+			new AIMessage({
+				content: "",
+				tool_calls: [{ id: "tc_limit", name: "propose_plan_create", args: {} }],
+			}),
+			new AIMessage("如果发生二次合成这就是缺陷！"),
+		]);
+
+		const res = await runZhiheGraph({
+			llm,
+			prisma: deps.prisma as never,
+			auditService: deps.auditService as never,
+			lockResolver: deps.lockResolver as never,
+			specialistTools: { market: [], ledger: [], plan: [limitTool], explainer: [] },
+			allTools: [limitTool],
+			getCapturedArtifacts: hub.getCaptured,
+			initialState: {
+				actor: actorOwner,
+				conversationId: "conv_1",
+				agentRunId: "run_limit",
+				requestId: null,
+				memberCount: 1,
+				baseCurrency: "CNY",
+				prepPreference: "balanced",
+				onboardingCompleted: true,
+				orgToolsEnabled: true,
+				pageContext: null,
+				explicitIntent: "plan_create",
+				activeProposalsSummary: [],
+				historyMessages: [],
+				userContent: "新建一个 10000 JPY 计划",
+			},
+			signal: new AbortController().signal,
+		});
+
+		expect(llm.calls).toBe(1);
+		expect(res.shortCircuitReason).toBe("LIMIT_EXCEEDED");
+		expect(res.usedFactualFallback).toBe(true);
+		expect(res.stageSignal?.state).toBe("limit");
+		expect(res.finalReply).toContain("没有任何变化");
+	});
+
+	it("D-A5 真异常路径：工具已产提案后第二轮 LLM 抛上游超时，保留提案并由确定性模板交付", async () => {
+		const deps = createStubDeps("OWNER");
+		const hub = createToolCallbackHub();
+		const fakeProposal = {
+			id: "prop_da5_err",
+			organizationId: "org_1",
+			kind: "PLAN_CREATE",
+			status: "PENDING",
+			inputPayload: { targetCurrency: "USD", targetAmount: "5000" },
+			previewSnapshot: {
+				plan: {
+					targetCurrency: "USD",
+					targetAmount: "5000.0000",
+					allocatedAmount: "0.0000",
+					latestPrepDate: "2027-02-01T00:00:00.000Z",
+				},
+			},
+			baseRevisions: { USD: "3" },
+			createdAt: "2026-12-01T10:00:00.000Z",
+		} as unknown as ProposalViewDto;
+
+		const okTool = tool(
+			async () => {
+				hub.captureProposal(fakeProposal);
+				return JSON.stringify({ kind: "proposal_created", proposal: fakeProposal });
+			},
+			{ name: "propose_plan_create", schema: z.object({}).strict() },
+		);
+
+		class ThrowOnSecondStreamModel extends ScriptedMiniModel {
+			override async *_streamResponseChunks(
+				messages: BaseMessage[],
+				options: BaseChatModelCallOptions,
+			): AsyncGenerator<ChatGenerationChunk> {
+				if (this.calls >= 1) {
+					this.calls += 1;
+					throw new Error("UPSTREAM_TIMEOUT");
+				}
+				yield* super._streamResponseChunks(messages, options);
+			}
+		}
+
+		const throwingModel = new ThrowOnSecondStreamModel([
+			new AIMessage({
+				content: "",
+				tool_calls: [{ id: "tc_ok", name: "propose_plan_create", args: {} }],
+			}),
+		]);
+
+		const res = await runZhiheGraph({
+			llm: throwingModel,
+			prisma: deps.prisma as never,
+			auditService: deps.auditService as never,
+			lockResolver: deps.lockResolver as never,
+			specialistTools: { market: [], ledger: [], plan: [okTool], explainer: [] },
+			allTools: [okTool],
+			getCapturedArtifacts: hub.getCaptured,
+			initialState: {
+				actor: actorOwner,
+				conversationId: "conv_1",
+				agentRunId: "run_da5_err",
+				requestId: null,
+				memberCount: 1,
+				baseCurrency: "CNY",
+				prepPreference: "balanced",
+				onboardingCompleted: true,
+				orgToolsEnabled: true,
+				pageContext: null,
+				explicitIntent: "plan_create",
+				activeProposalsSummary: [],
+				historyMessages: [],
+				userContent: "新建一个 5000 USD 计划",
+			},
+			signal: new AbortController().signal,
+		});
+
+		expect(res.createdProposal?.id).toBe("prop_da5_err");
+		expect(res.usedFactualFallback).toBe(true);
+		expect(res.finalReply).toContain("5,000.0000 USD");
 		expect(res.finalReply).toContain("确认后会留存一条账本变更记录");
 	});
 

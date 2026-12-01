@@ -316,10 +316,16 @@ export function extractSlotsFromProposal(
 	const slots: Record<string, ResolvedSlot> = {};
 	const preview = isRecord(proposal.previewSnapshot) ? proposal.previewSnapshot : {};
 	const input = isRecord(proposal.inputPayload) ? proposal.inputPayload : {};
-	const planObj = isRecord(preview.plan) ? preview.plan : {};
-	const capsObj = isRecord(preview.caps) ? preview.caps : {};
+	const planObj = isRecord(preview.plan) ? preview.plan : preview;
+	const adjustObj = isRecord(preview.adjustPreview) ? preview.adjustPreview : {};
+	const capsObj = isRecord(preview.caps)
+		? preview.caps
+		: isRecord(adjustObj.caps)
+			? adjustObj.caps
+			: {};
 	const ccy =
 		asString(planObj.targetCurrency) ??
+		asString(preview.targetCurrency) ??
 		asString(input.targetCurrency) ??
 		"";
 	const rev = ccy ? (proposal.baseRevisions[ccy] ?? null) : null;
@@ -327,22 +333,28 @@ export function extractSlotsFromProposal(
 	const pairs: Array<[string, unknown, string]> = [
 		[
 			"target",
-			planObj.targetAmount ?? input.targetAmount ?? input.newTargetAmount,
+			planObj.targetAmount ??
+				adjustObj.afterTargetAmount ??
+				input.targetAmount ??
+				input.newTargetAmount,
 			ccy,
 		],
 		[
 			"allocated",
-			planObj.allocatedAmount ?? input.allocatedAmount ?? input.newAllocAmount,
+			planObj.allocatedAmount ??
+				adjustObj.afterAllocAmount ??
+				input.allocatedAmount ??
+				input.newAllocAmount,
 			ccy,
 		],
 		[
 			"gap",
-			planObj.gap,
+			planObj.gap ?? adjustObj.afterGap,
 			ccy,
 		],
 		[
 			"latest_prep",
-			planObj.latestPrepDate,
+			planObj.latestPrepDate ?? adjustObj.latestPrepDate,
 			"ISO_DATE",
 		],
 		[
@@ -389,17 +401,24 @@ export function findMatchingSlotByToken(
 	token: string,
 	slotRegistry: Record<string, ResolvedSlot>,
 ): ResolvedSlot | null {
-	const normalizedToken = normalizeNumericString(token);
-	const cleanLower = token.trim().toLowerCase();
+	const numOnlyMatch = token.match(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/);
+	const normalizedNum = numOnlyMatch?.[0]
+		? normalizeNumericString(numOnlyMatch[0])
+		: null;
+	const cleanLower = token.replace(/,/g, "").trim().toLowerCase();
 
 	for (const slot of Object.values(slotRegistry)) {
-		if (normalizeNumericString(slot.value) === normalizedToken) {
+		if (
+			normalizedNum !== null &&
+			/^-?\d+(?:\.\d+)?$/.test(slot.value) &&
+			normalizeNumericString(slot.value) === normalizedNum
+		) {
 			return slot;
 		}
 		if (slot.unit === "ISO_DATE" && slot.value.slice(0, 10) === cleanLower) {
 			return slot;
 		}
-		if (slot.display.toLowerCase().includes(cleanLower) && cleanLower.length >= 4) {
+		if (slot.display.replace(/,/g, "").trim().toLowerCase() === cleanLower) {
 			return slot;
 		}
 	}

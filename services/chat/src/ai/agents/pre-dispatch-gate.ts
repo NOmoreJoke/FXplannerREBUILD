@@ -120,14 +120,32 @@ export async function evaluatePreDispatchGate(
 	deps: PreDispatchGateDeps,
 	input: PreDispatchGateInput,
 ): Promise<PreDispatchGateResult> {
-	// 1. 双锁校验（本人注销锁 + 当前组织清空/删除锁）
-	const lock = await deps.lockResolver.resolve(
-		{
-			userId: input.actor.userId,
-			organizationId: input.actor.organizationId,
-		},
-		{ method: "POST" },
-	);
+	// 1. 双锁校验（本人注销锁 + 当前组织清空/删除锁，异常时 fail-closed）
+	let lock;
+	try {
+		lock = await deps.lockResolver.resolve(
+			{
+				userId: input.actor.userId,
+				organizationId: input.actor.organizationId,
+			},
+			{ method: "POST" },
+		);
+	} catch (error) {
+		deps.logger?.warn(
+			`PreDispatchPermissionGate 锁判定失败: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		await recordGateDeniedAudit(deps, input, "agent.gate.blocked", {
+			reason: "LOCK_CHECK_FAILED",
+		});
+		return {
+			allow: false,
+			shortCircuitReason: "LOCKED_OR_DISABLED",
+			stageSignal: null,
+			blockCategory: "LOCKED_ORGANIZATION",
+			blockMessage:
+				"安全状态校验暂时不可用，已暂停此次操作，你的账本没有任何变化，请稍后重试。",
+		};
+	}
 	if (lock.userDeleted || lock.personalLock !== null) {
 		await recordGateDeniedAudit(deps, input, "agent.gate.blocked", {
 			reason: "ACCOUNT_PENDING_DELETION",
@@ -156,15 +174,33 @@ export async function evaluatePreDispatchGate(
 	}
 
 	// 2. 实时重查 ACTIVE Membership
-	const membership = await deps.prisma.membership.findUnique({
-		where: {
-			organizationId_userId: {
-				organizationId: input.actor.organizationId,
-				userId: input.actor.userId,
+	let membership;
+	try {
+		membership = await deps.prisma.membership.findUnique({
+			where: {
+				organizationId_userId: {
+					organizationId: input.actor.organizationId,
+					userId: input.actor.userId,
+				},
 			},
-		},
-		select: { status: true, role: true },
-	});
+			select: { status: true, role: true },
+		});
+	} catch (error) {
+		deps.logger?.warn(
+			`PreDispatchPermissionGate 成员校验失败: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		await recordGateDeniedAudit(deps, input, "agent.gate.blocked", {
+			reason: "MEMBERSHIP_CHECK_FAILED",
+		});
+		return {
+			allow: false,
+			shortCircuitReason: "LOCKED_OR_DISABLED",
+			stageSignal: null,
+			blockCategory: "MEMBERSHIP_INVALID",
+			blockMessage:
+				"当前成员访问资格暂时无法核实，已暂停操作，你的账本没有任何变化。",
+		};
+	}
 	if (!membership || membership.status !== "ACTIVE" || !isOrganizationRole(membership.role)) {
 		await recordGateDeniedAudit(deps, input, "agent.gate.blocked", {
 			reason: "MEMBERSHIP_INVALID",

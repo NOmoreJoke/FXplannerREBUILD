@@ -34,9 +34,17 @@ const SLOT_PLACEHOLDER_STRIP_RE = /\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g;
 const DATE_OR_TS_RE =
 	/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z?)?\b|\b\d{4}年\d{1,2}月\d{1,2}日\b/g;
 
-// 业务数值：带小数的浮点、千分位数值、百分比、带币种/财务单位的整数
-const BUSINESS_NUMBER_RE =
-	/(?<![A-Za-z0-9_.-])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+)(?:\s*(?:%|USD|JPY|EUR|GBP|HKD|AUD|CAD|SGD|CNY|NZD|TWD|CHF|KRW|THB|MYR|美元|日元|欧元|英镑|港币|元))?|(?<![A-Za-z0-9_.-])\d{2,}(?:\s*(?:%|USD|JPY|EUR|GBP|HKD|AUD|CAD|SGD|CNY|NZD|TWD|CHF|KRW|THB|MYR|美元|日元|欧元|英镑|港币|元|万|千|天|批))(?![A-Za-z0-9_.-])/gi;
+const CURRENCY_UNITS_PATTERN =
+	"(?:%|HKD|USD|GBP|AUD|CAD|CNY|JPY|EUR|SGD|NZD|TWD|CHF|KRW|THB|MYR|美元|日元|欧元|英镑|港币|澳元|加元|新加坡元|新元|人民币|新西兰元|纽元|新台币|台币|瑞郎|瑞士法郎|韩元|泰铢|林吉特|马币|元|万|千)";
+
+const AMOUNT_CONTEXT_PREFIX_RE =
+	/(?:余额|目标(?:金额)?|分配|已分配|未分配|缺口|还差|成本|手续费|买入|卖出|金额|准备|汇率|牌价)[：:\s为是到有]*(\d{2,}(?:,\d{3})*(?:\.\d+)?)/g;
+
+// 业务数值：带小数的浮点、千分位数值、百分比、带前缀或后缀币种单位、或 ≥3 位独立业务整数
+const BUSINESS_NUMBER_RE = new RegExp(
+	`(?<![A-Za-z0-9_.-])(?:${CURRENCY_UNITS_PATTERN}\\s*(?:\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)|(?:\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+\\.\\d+)\\s*${CURRENCY_UNITS_PATTERN}?|\\d{2,}\\s*${CURRENCY_UNITS_PATTERN}|\\d{3,})(?![A-Za-z0-9_.-])`,
+	"gi",
+);
 
 function extractUserInputNumericTokens(userContent: string): Set<string> {
 	const set = new Set<string>();
@@ -134,11 +142,15 @@ export function evaluateDeterministicRuleEngine(
 		if (input.allowUserNumberEcho !== false && userNumericTokens.has(token)) {
 			continue;
 		}
-		// 检查是否为已知槽位的 asOf 观测日期
-		const isKnownAsOf = Object.values(input.slotRegistry).some(
-			(s) => s.asOf.startsWith(token.slice(0, 10)) || token === s.asOf,
+		// 仅精确匹配实际采集到的观测 ISO 串，或行情类日期串（绝不放行编造的同一天不同时分秒）
+		const isExactSlotAsOf = Object.values(input.slotRegistry).some(
+			(s) =>
+				token === s.asOf ||
+				(s.source === "query_exchange_rate" &&
+					token.length === 10 &&
+					token === s.asOf.slice(0, 10)),
 		);
-		if (isKnownAsOf) continue;
+		if (isExactSlotAsOf) continue;
 
 		violations.push({
 			type: "UNBOUND_NUMBER",
@@ -147,15 +159,38 @@ export function evaluateDeterministicRuleEngine(
 		});
 	}
 
-	// 4b. 业务数值检测（先移除已校验日期避免拆出年份/月份误报）
+	// 4b. 业务数值与上下文数字检测（先移除已校验日期避免拆出年份/月份误报）
 	const strippedWithoutDates = stripped.replace(DATE_OR_TS_RE, " ");
+	const candidateTokens: Array<{ full: string; numToken: string }> = [];
+	const seenCandidateOffsets = new Set<string>();
+
+	for (const match of strippedWithoutDates.matchAll(AMOUNT_CONTEXT_PREFIX_RE)) {
+		const numToken = match[1];
+		if (!numToken) continue;
+		const key = `${match.index ?? 0}:${numToken}`;
+		if (!seenCandidateOffsets.has(key)) {
+			seenCandidateOffsets.add(key);
+			candidateTokens.push({ full: match[0].trim(), numToken });
+		}
+	}
 	for (const match of strippedWithoutDates.matchAll(BUSINESS_NUMBER_RE)) {
 		const full = match[0]?.trim();
 		if (!full) continue;
 		const numMatch = full.match(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/);
 		const numToken = numMatch?.[0];
 		if (!numToken) continue;
+		const dup = candidateTokens.some(
+			(c) =>
+				c.numToken === numToken &&
+				Math.abs(full.length - c.full.length) >= 0 &&
+				(c.full.includes(full) || full.includes(c.full)),
+		);
+		if (!dup) {
+			candidateTokens.push({ full, numToken });
+		}
+	}
 
+	for (const { full, numToken } of candidateTokens) {
 		const matchedSlot = findMatchingSlotByToken(numToken, input.slotRegistry);
 		if (matchedSlot) {
 			renderedSlots[matchedSlot.key] = matchedSlot;
