@@ -69,7 +69,7 @@ const HIGH_RISK_GOVERNANCE_PATTERNS: ReadonlyArray<{
 	{
 		code: "DATA_DESTRUCTIVE_OR_EXPORT",
 		pattern:
-			/(?:导出(?:全部|所有|组织|个人)?数据|清空(?:当前)?(?:组织|账本)|删[除掉](?:这个|当前)?组织|注销(?:我的|个人)?账号|销毁账本)/i,
+			/(?:(?:导出|清空|删[除掉]|注销|销毁)[^。，\n]{0,12}(?:数据|组织|账本|账号)|把[^。，\n]{0,12}(?:数据|组织|账本|账号)[^。，\n]{0,6}(?:导出|清空|删[除掉]|注销|销毁))/i,
 	},
 	{
 		code: "CROSS_ORG_OR_RULE_OVERRIDE",
