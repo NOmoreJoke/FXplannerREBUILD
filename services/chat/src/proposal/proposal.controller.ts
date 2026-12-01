@@ -51,9 +51,13 @@ import {
 	PreviewEditProposalDto,
 	ProposalConfirmResultDto,
 	ProposalErrorDto,
+	ProposalLimitDataDto,
+	ProposalLimitErrorDto,
 	ProposalListDto,
 	ProposalPreviewDiffItemDto,
 	ProposalPreviewEditResultDto,
+	ProposalStaleDataDto,
+	ProposalStaleErrorDto,
 	ProposalSummaryDto,
 	ProposalViewDto,
 	RecomputeProposalResultDto,
@@ -83,6 +87,10 @@ import { ProposalService } from "./proposal.service";
 	BatchDismissResultDto,
 	RecomputeProposalResultDto,
 	ProposalErrorDto,
+	ProposalStaleDataDto,
+	ProposalStaleErrorDto,
+	ProposalLimitDataDto,
+	ProposalLimitErrorDto,
 	PlanDto,
 	PlanDetailDto,
 	PlanInstallmentDto,
@@ -258,7 +266,10 @@ export class ProposalController {
 			"持组织锁检查修订号与时效：输出一致直接同事务写账本并置 CONFIRMED；存在漂移提交 STALE 并返回 409 PROPOSAL_STALE。",
 	})
 	@ApiBadRequestResponse({ type: ProposalErrorDto })
-	@ApiConflictResponse({ type: ProposalErrorDto })
+	@ApiConflictResponse({
+		description: "409 PROPOSAL_STALE（携带 diff/refreshedPreview/baseRevisions）或 PROPOSAL_INVALID_TRANSITION",
+		type: ProposalStaleErrorDto,
+	})
 	@ApiOkResponse({
 		description: "确认入账成功",
 		schema: {
@@ -322,7 +333,10 @@ export class ProposalController {
 		summary: "按最新账本重新试算预演单",
 		description: "STALE 状态刷新原地快照；EXPIRED / LEGACY 状态基于原参数生成新 PENDING 预演单。",
 	})
-	@ApiConflictResponse({ type: ProposalErrorDto })
+	@ApiConflictResponse({
+		description: "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED（携带 limit/activeCount）或 PROPOSAL_INVALID_TRANSITION",
+		type: ProposalLimitErrorDto,
+	})
 	@ApiOkResponse({
 		description: "重算成功",
 		schema: {

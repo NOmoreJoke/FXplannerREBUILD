@@ -319,9 +319,32 @@ export class ProposalService {
 					);
 				}
 
+				if (params.conversationId) {
+					const conv = await tx.aiConversation.findFirst({
+						where: {
+							id: params.conversationId,
+							organizationId: actor.organizationId,
+							userId: actor.userId,
+						},
+						select: { id: true },
+					});
+					if (!conv) {
+						throw new ProposalInvalidParamsException(
+							"关联会话不存在或不属于当前操作者与组织",
+						);
+					}
+				}
+
+				// I-4：严禁由 Agent 工具入参预置人类确认/乐观锁时间戳字段
+				const sanitizedInput: Record<string, unknown> = {
+					...params.inputPayload,
+				};
+				delete sanitizedInput.confirmReopen;
+				delete sanitizedInput.expectedUpdatedAt;
+
 				const prepared = await this.buildProposalSnapshotInTx(tx, actor, {
 					kind: params.kind,
-					inputPayload: params.inputPayload,
+					inputPayload: sanitizedInput,
 					defaultPrepPreference: preferences.prepPreference,
 				});
 
@@ -412,7 +435,7 @@ export class ProposalService {
 		}
 	}
 
-	/** W42 助手消息落库同事务回填 proposal.messageId */
+	/** W42 助手消息落库同事务回填 proposal.messageId（仅限活跃提案） */
 	async attachMessageIdInTx(
 		tx: Prisma.TransactionClient,
 		actor: Pick<ActorContext, "organizationId" | "userId">,
@@ -424,6 +447,7 @@ export class ProposalService {
 				id: proposalId,
 				organizationId: actor.organizationId,
 				createdById: actor.userId,
+				status: { in: [...ACTIVE_PROPOSAL_STATUSES] },
 			},
 			data: { messageId },
 		});
@@ -548,10 +572,15 @@ export class ProposalService {
 			this.prisma,
 			actor.organizationId,
 		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再试算",
+			);
+		}
 		const prepared = await this.buildProposalSnapshotInTx(this.prisma, actor, {
 			kind: row.kind,
 			inputPayload: mergedInput,
-			defaultPrepPreference: preferences?.prepPreference ?? "balanced",
+			defaultPrepPreference: preferences.prepPreference,
 		});
 
 		const fieldDiff = computeFieldDiff(originalInput, prepared.normalizedInput);
@@ -646,6 +675,22 @@ export class ProposalService {
 							resolvedAt: now,
 						},
 					});
+					await this.auditService.recordInTx(tx, {
+						organizationId: actor.organizationId,
+						actorUserId: actor.userId,
+						actorType: "USER",
+						action: "proposal.expire",
+						targetType: "agent_proposal",
+						targetId: proposal.id,
+						result: "SUCCESS",
+						requestId,
+						agentRunId: proposal.agentRunId,
+						detail: {
+							proposalId: proposal.id,
+							containerExpired: expiry.containerExpired,
+							quoteExpired: expiry.quoteExpired,
+						},
+					});
 					return { outcome: "EXPIRED" };
 				}
 
@@ -702,6 +747,18 @@ export class ProposalService {
 								invalidReason: reason,
 								resolvedAt: now,
 							},
+						});
+						await this.auditService.recordInTx(tx, {
+							organizationId: actor.organizationId,
+							actorUserId: actor.userId,
+							actorType: "USER",
+							action: "proposal.invalidate",
+							targetType: "agent_proposal",
+							targetId: proposal.id,
+							result: "SUCCESS",
+							requestId,
+							agentRunId: proposal.agentRunId,
+							detail: { proposalId: proposal.id, reason },
 						});
 						return { outcome: "INVALIDATED", reason };
 					}
@@ -822,13 +879,14 @@ export class ProposalService {
 					committedTargetId = committedPlan.id;
 				} else {
 					const planId = readRequiredString(prepared.normalizedInput, "planId");
-					if (prepared.reopenTriggered && dto.acknowledgedReopen !== true) {
-						// 若前端在 confirm 调用时携带 acknowledgedReopen=true 才放行；也可沿用 inputPayload.confirmReopen
-						if (prepared.normalizedInput.confirmReopen !== true) {
-							throw new ProposalInvalidParamsException(
-								"已完成计划提高目标会重新开启该计划，请明确确认后提交",
-							);
-						}
+					if (
+						prepared.reopenTriggered &&
+						dto.acknowledgedReopen !== true &&
+						dto.inputPayload?.confirmReopen !== true
+					) {
+						throw new ProposalInvalidParamsException(
+							"已完成计划提高目标会重新开启该计划，请明确确认后提交",
+						);
 					}
 					const adjustDto = this.toAdjustPlanDto(
 						prepared.normalizedInput,
@@ -1068,6 +1126,7 @@ export class ProposalService {
 						actorType: "USER",
 						action: "proposal.batch_dismiss",
 						targetType: "agent_proposal",
+						targetId: dismissedIds[0] ?? null,
 						result: "SUCCESS",
 						requestId,
 						detail: { dismissedIds, skippedCount: skippedIds.length },
@@ -1181,9 +1240,22 @@ export class ProposalService {
 								prepared.previewSnapshot as Prisma.InputJsonValue,
 							baseRevisions:
 								prepared.baseRevisions as Prisma.InputJsonValue,
+							quoteAt: proposal.quoteAt ? now : null,
 							expiresAt,
 							resolvedAt: null,
 						},
+					});
+					await this.auditService.recordInTx(tx, {
+						organizationId: actor.organizationId,
+						actorUserId: actor.userId,
+						actorType: "USER",
+						action: "proposal.recompute",
+						targetType: "agent_proposal",
+						targetId: proposal.id,
+						result: "SUCCESS",
+						requestId,
+						agentRunId: proposal.agentRunId,
+						detail: { proposalId: proposal.id, mode: "in_place" },
 					});
 					const refreshed = await tx.agentProposal.findFirstOrThrow({
 						where: { id: proposal.id, ...orgWhere(actor), createdById: actor.userId },
@@ -1228,6 +1300,22 @@ export class ProposalService {
 							prepared.baseRevisions as Prisma.InputJsonValue,
 						quoteAt: proposal.quoteAt ? now : null,
 						expiresAt,
+					},
+				});
+				await this.auditService.recordInTx(tx, {
+					organizationId: actor.organizationId,
+					actorUserId: actor.userId,
+					actorType: "USER",
+					action: "proposal.recompute",
+					targetType: "agent_proposal",
+					targetId: created.id,
+					result: "SUCCESS",
+					requestId,
+					agentRunId: proposal.agentRunId,
+					detail: {
+						proposalId: created.id,
+						replacedProposalId: proposal.id,
+						mode: "clone",
 					},
 				});
 				return {
@@ -1574,10 +1662,21 @@ export class ProposalService {
 		const adjustPreview: AdjustPreviewResultDto =
 			await this.planService.previewAdjust(actor, planId, adjustDto, db);
 
+		if (
+			adjustPreview.reopen &&
+			(normalizedAdjust.newAllocAmount !== undefined ||
+				normalizedAdjust.pacePreference !== undefined ||
+				normalizedAdjust.prepLeadDays !== undefined)
+		) {
+			throw new ProposalInvalidParamsException(
+				"已完成计划重新开启只调整目标金额，不能同时修改分配总额、节奏或准备缓冲",
+			);
+		}
+
+		// I-1：每次基于最新 plan 行构建快照时一律回填最新的 plan.updatedAt 乐观锁基准
 		const finalInput: Record<string, unknown> = {
 			...normalizedAdjust,
-			expectedUpdatedAt:
-				normalizedAdjust.expectedUpdatedAt ?? plan.updatedAt.toISOString(),
+			expectedUpdatedAt: plan.updatedAt.toISOString(),
 		};
 		const previewSnapshot: Record<string, unknown> = {
 			kind: "PLAN_ADJUST",

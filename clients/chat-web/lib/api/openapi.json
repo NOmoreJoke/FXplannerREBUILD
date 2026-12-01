@@ -4324,11 +4324,11 @@
             }
           },
           "409": {
-            "description": "",
+            "description": "409 PROPOSAL_STALE（携带 diff/refreshedPreview/baseRevisions）或 PROPOSAL_INVALID_TRANSITION",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProposalErrorDto"
+                  "$ref": "#/components/schemas/ProposalStaleErrorDto"
                 }
               }
             }
@@ -4462,11 +4462,11 @@
             }
           },
           "409": {
-            "description": "",
+            "description": "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED（携带 limit/activeCount）或 PROPOSAL_INVALID_TRANSITION",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProposalErrorDto"
+                  "$ref": "#/components/schemas/ProposalLimitErrorDto"
                 }
               }
             }
@@ -10238,6 +10238,113 @@
         },
         "required": [
           "proposal"
+        ]
+      },
+      "ProposalStaleDataDto": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "漂移原因",
+            "enum": [
+              "LEDGER_DRIFT",
+              "TARGET_CHANGED",
+              "QUOTE_EXPIRED"
+            ]
+          },
+          "diff": {
+            "description": "新旧预览差异列表",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalPreviewDiffItemDto"
+            }
+          },
+          "refreshedPreview": {
+            "type": "object",
+            "description": "刷新后的最新试算预览快照"
+          },
+          "baseRevisions": {
+            "type": "object",
+            "description": "刷新后的账本基准修订号 { [currencyCode]: revisionString }",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "reason",
+          "diff",
+          "refreshedPreview",
+          "baseRevisions"
+        ]
+      },
+      "ProposalStaleErrorDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "错误码"
+          },
+          "message": {
+            "type": "string",
+            "description": "错误描述"
+          },
+          "data": {
+            "description": "409 PROPOSAL_STALE 漂移详情",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProposalStaleDataDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ]
+      },
+      "ProposalLimitDataDto": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "number",
+            "description": "活跃预演单上限（默认 20）"
+          },
+          "activeCount": {
+            "type": "number",
+            "description": "当前活跃预演单数量"
+          }
+        },
+        "required": [
+          "limit",
+          "activeCount"
+        ]
+      },
+      "ProposalLimitErrorDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "错误码"
+          },
+          "message": {
+            "type": "string",
+            "description": "错误描述"
+          },
+          "data": {
+            "description": "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProposalLimitDataDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
         ]
       },
       "ListConversationsQueryDto": {

@@ -5,7 +5,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ActorContext } from "../../src/authorization/authorization.types";
 import { ProposalService } from "../../src/proposal/proposal.service";
 import { PrismaService } from "../../src/prisma/prisma.service";
-import { runBehindAdvisoryLock } from "../helpers/postgres-lock-barrier";
 import {
 	cleanupOrgLedgers,
 	createOrgLedger,
@@ -14,8 +13,13 @@ import {
 	type OrgLedger,
 } from "../helpers/organization-ledger-test-helper";
 import {
+	raceBehindAdvisoryLock,
+	runBehindAdvisoryLock,
+} from "../helpers/postgres-lock-barrier";
+import {
 	PLAN_EXPECT_USE_DATE,
 	PLAN_START_DATE,
+	seedPlanWithAllocation,
 } from "../helpers/plan-test-helper";
 import {
 	cleanupUser,
@@ -649,5 +653,286 @@ describe("ProposalModule API (/api/organizations/current/proposals)", () => {
 			},
 		});
 		expect(deniedAudit).not.toBeNull();
+	});
+
+	it("对抗性补强（I-1/I-4/I-5/N-1/N-2）：recompute 刷新更新时间戳、重开人类门控、并发双确认与 20 上限重算阻断", async () => {
+		// 先清理 ownerA 的活跃单
+		const active = await prisma.agentProposal.findMany({
+			where: {
+				organizationId: ledgerA.orgId,
+				createdById: ledgerA.owner.userId,
+				status: { in: ["PENDING", "STALE"] },
+			},
+			select: { id: true },
+		});
+		if (active.length > 0) {
+			await request(app.getHttpServer())
+				.post("/api/organizations/current/proposals/batch-dismiss")
+				.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+				.send({ ids: active.map((a) => a.id) })
+				.expect(200);
+		}
+
+		// I-1 回归：PLAN_ADJUST PENDING → 外部调整计划导致 TARGET_CHANGED → recompute 必须刷新 expectedUpdatedAt → 随后 confirm 200
+		const planForRecompute = await request(app.getHttpServer())
+			.post("/api/plans")
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({
+				name: "I-1 回归计划",
+				targetCurrency: "JPY",
+				targetAmount: "100000",
+				expectUseDate: PLAN_EXPECT_USE_DATE,
+				prepLeadDays: 3,
+				pacePreference: "balanced",
+				startDate: PLAN_START_DATE,
+				allocatedAmount: "0",
+			})
+			.expect(201);
+		const planRecId = planForRecompute.body.data.id as string;
+		const recDetail = await request(app.getHttpServer())
+			.get(`/api/plans/${planRecId}`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
+
+		const adjRecompProp = await proposalService.createPendingFromAgent(
+			ownerActorA,
+			{
+				kind: "PLAN_ADJUST",
+				inputPayload: {
+					planId: planRecId,
+					newTargetAmount: "150000",
+					// I-4：即便 Agent 试图伪造旧 expectedUpdatedAt，也应被服务端以真实 plan.updatedAt 覆盖
+					expectedUpdatedAt: "2020-01-01T00:00:00.000Z",
+				},
+			},
+		);
+		expect(adjRecompProp.inputPayload.expectedUpdatedAt).not.toBe(
+			"2020-01-01T00:00:00.000Z",
+		);
+
+		// 外部改写同一计划
+		await request(app.getHttpServer())
+			.patch(`/api/plans/${planRecId}`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({
+				expectedUpdatedAt: recDetail.body.data.updatedAt,
+				newTargetAmount: "120000",
+			})
+			.expect(200);
+
+		// 此时 confirm → STALE (TARGET_CHANGED)
+		const staleTarget = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${adjRecompProp.id}/confirm`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({})
+			.expect(409);
+		expect(staleTarget.body.code).toBe("PROPOSAL_STALE");
+		expect(staleTarget.body.data.reason).toBe("TARGET_CHANGED");
+
+		// STALE → recompute 原地刷新，且刷新 expectedUpdatedAt；紧接 confirm 直接 200（不得再次误判 TARGET_CHANGED）
+		const recomputed = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${adjRecompProp.id}/recompute`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
+		expect(recomputed.body.data.proposal.status).toBe("PENDING");
+
+		const confirmAfterRecomp = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${adjRecompProp.id}/confirm`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({})
+			.expect(200);
+		expect(confirmAfterRecomp.body.data.proposal.status).toBe("CONFIRMED");
+		expect(confirmAfterRecomp.body.data.committedPlanDetail.targetAmount).toBe(
+			"150000.0000",
+		);
+
+		// I-4 + I-5 + N-2：已完成计划重新开启门槛与组合参数拒绝
+		const completedPlanId = await seedPlanWithAllocation(
+			prisma,
+			ledgerA.owner.userId,
+			{
+				organizationId: ledgerA.orgId,
+				name: "已严格完成计划",
+				targetCurrency: "JPY",
+				targetAmount: "50000",
+				allocatedAmount: "50000",
+				usedAmount: "50000",
+			},
+		);
+		await prisma.plan.updateMany({
+			where: { id: completedPlanId, organizationId: ledgerA.orgId },
+			data: { status: "COMPLETED" },
+		});
+
+		// N-2：重开时携带 newAllocAmount/pacePreference/prepLeadDays 直接 400 拒绝（不产出无法确认的预演单）
+		await expect(
+			proposalService.createPendingFromAgent(ownerActorA, {
+				kind: "PLAN_ADJUST",
+				inputPayload: {
+					planId: completedPlanId,
+					newTargetAmount: "80000",
+					pacePreference: "aggressive",
+				},
+			}),
+		).rejects.toMatchObject({
+			response: { code: "PROPOSAL_INVALID_PARAMS" },
+		});
+
+		// I-4：即便入参夹带 confirmReopen: true，服务端剥离；未传人类 acknowledgedReopen 时 confirm 仍 400
+		const reopenProp = await proposalService.createPendingFromAgent(ownerActorA, {
+			kind: "PLAN_ADJUST",
+			inputPayload: {
+				planId: completedPlanId,
+				newTargetAmount: "80000",
+				confirmReopen: true,
+			},
+		});
+		expect(reopenProp.inputPayload.confirmReopen).toBeUndefined();
+
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${reopenProp.id}/confirm`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({})
+			.expect(400);
+
+		const reopenConfirmed = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${reopenProp.id}/confirm`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({ acknowledgedReopen: true })
+			.expect(200);
+		expect(reopenConfirmed.body.data.committedPlanDetail.status).toBe("ACTIVE");
+		expect(reopenConfirmed.body.data.committedPlanDetail.targetAmount).toBe(
+			"80000.0000",
+		);
+
+		// 并发双确认：同一提案通过屏障同时确认，1 个 200 CONFIRMED，另一个 409 PROPOSAL_INVALID_TRANSITION
+		const raceProp = await proposalService.createPendingFromAgent(ownerActorA, {
+			kind: "PLAN_CREATE",
+			inputPayload: {
+				name: "并发双确认测试",
+				targetCurrency: "JPY",
+				targetAmount: "100000",
+				expectUseDate: PLAN_EXPECT_USE_DATE,
+				prepLeadDays: 3,
+				pacePreference: "balanced",
+				startDate: PLAN_START_DATE,
+				allocatedAmount: "0",
+			},
+		});
+		const raceResults = await raceBehindAdvisoryLock(
+			prisma,
+			`membership:${ledgerA.orgId}`,
+			[
+				() =>
+					request(app.getHttpServer())
+						.post(`/api/organizations/current/proposals/${raceProp.id}/confirm`)
+						.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+						.send({}),
+				() =>
+					request(app.getHttpServer())
+						.post(`/api/organizations/current/proposals/${raceProp.id}/confirm`)
+						.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+						.send({}),
+			],
+		);
+		const statuses = raceResults.map((r) => r.status).sort();
+		expect(statuses).toEqual([200, 409]);
+		const loser = raceResults.find((r) => r.status === 409)!;
+		expect(loser.body.code).toBe("PROPOSAL_INVALID_TRANSITION");
+
+		// 单条 POST /:id/dismiss
+		const dismissProp = await proposalService.createPendingFromAgent(
+			ownerActorA,
+			{
+				kind: "PLAN_CREATE",
+				inputPayload: {
+					targetCurrency: "JPY",
+					targetAmount: "100000",
+					expectUseDate: PLAN_EXPECT_USE_DATE,
+					prepLeadDays: 3,
+					pacePreference: "balanced",
+					startDate: PLAN_START_DATE,
+					allocatedAmount: "0",
+				},
+			},
+		);
+		const dismissedSingle = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${dismissProp.id}/dismiss`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
+		expect(dismissedSingle.body.data.status).toBe("DISMISSED");
+
+		// N-1：绑定不属于当前用户/组织的 conversationId → 400 PROPOSAL_INVALID_PARAMS
+		const otherConv = await prisma.aiConversation.create({
+			data: {
+				userId: operatorA.userId,
+				organizationId: ledgerA.orgId,
+				title: "other-user-conv",
+			},
+		});
+		await expect(
+			proposalService.createPendingFromAgent(ownerActorA, {
+				kind: "PLAN_CREATE",
+				conversationId: otherConv.id,
+				inputPayload: {
+					targetCurrency: "JPY",
+					targetAmount: "100000",
+					expectUseDate: PLAN_EXPECT_USE_DATE,
+					prepLeadDays: 3,
+					pacePreference: "balanced",
+					startDate: PLAN_START_DATE,
+					allocatedAmount: "0",
+				},
+			}),
+		).rejects.toMatchObject({
+			response: { code: "PROPOSAL_INVALID_PARAMS" },
+		});
+
+		// 非法输入校验 400 + EXPIRED 单在 20 条满上限时 recompute 409
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${dismissProp.id}/preview`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({ inputPayload: { targetAmount: "not-a-number" } })
+			.expect(409); // DISMISSED 已终态拦截
+
+		const expAtLimit = await proposalService.createPendingFromAgent(
+			ownerActorA,
+			{
+				kind: "PLAN_CREATE",
+				inputPayload: {
+					targetCurrency: "JPY",
+					targetAmount: "100000",
+					expectUseDate: PLAN_EXPECT_USE_DATE,
+					prepLeadDays: 3,
+					pacePreference: "balanced",
+					startDate: PLAN_START_DATE,
+					allocatedAmount: "0",
+				},
+			},
+		);
+		// 让它过期，再凑满 20 张活跃单
+		await prisma.agentProposal.updateMany({
+			where: { id: expAtLimit.id, organizationId: ledgerA.orgId },
+			data: { status: "EXPIRED", resolvedAt: new Date() },
+		});
+		for (let i = 0; i < 20; i++) {
+			await proposalService.createPendingFromAgent(ownerActorA, {
+				kind: "PLAN_CREATE",
+				inputPayload: {
+					targetCurrency: "JPY",
+					targetAmount: "100000",
+					expectUseDate: PLAN_EXPECT_USE_DATE,
+					prepLeadDays: 3,
+					pacePreference: "balanced",
+					startDate: PLAN_START_DATE,
+					allocatedAmount: "0",
+				},
+			});
+		}
+		const expRecompLimit = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${expAtLimit.id}/recompute`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(409);
+		expect(expRecompLimit.body.code).toBe("PROPOSAL_ACTIVE_LIMIT_EXCEEDED");
 	});
 });

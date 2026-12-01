@@ -4657,6 +4657,43 @@ export interface components {
             /** @description 若由 EXPIRED / LEGACY 重开新提案，返回原提案 ID */
             replacedProposalId?: string | null;
         };
+        ProposalStaleDataDto: {
+            /**
+             * @description 漂移原因
+             * @enum {string}
+             */
+            reason: "LEDGER_DRIFT" | "TARGET_CHANGED" | "QUOTE_EXPIRED";
+            /** @description 新旧预览差异列表 */
+            diff: components["schemas"]["ProposalPreviewDiffItemDto"][];
+            /** @description 刷新后的最新试算预览快照 */
+            refreshedPreview: Record<string, never>;
+            /** @description 刷新后的账本基准修订号 { [currencyCode]: revisionString } */
+            baseRevisions: {
+                [key: string]: string;
+            };
+        };
+        ProposalStaleErrorDto: {
+            /** @description 错误码 */
+            code: string;
+            /** @description 错误描述 */
+            message: string;
+            /** @description 409 PROPOSAL_STALE 漂移详情 */
+            data: components["schemas"]["ProposalStaleDataDto"];
+        };
+        ProposalLimitDataDto: {
+            /** @description 活跃预演单上限（默认 20） */
+            limit: number;
+            /** @description 当前活跃预演单数量 */
+            activeCount: number;
+        };
+        ProposalLimitErrorDto: {
+            /** @description 错误码 */
+            code: string;
+            /** @description 错误描述 */
+            message: string;
+            /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情 */
+            data: components["schemas"]["ProposalLimitDataDto"];
+        };
         ListConversationsQueryDto: {
             /**
              * @description 条数上限（1~100）
@@ -7973,12 +8010,13 @@ export interface operations {
                     "application/json": components["schemas"]["ProposalErrorDto"];
                 };
             };
+            /** @description 409 PROPOSAL_STALE（携带 diff/refreshedPreview/baseRevisions）或 PROPOSAL_INVALID_TRANSITION */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProposalErrorDto"];
+                    "application/json": components["schemas"]["ProposalStaleErrorDto"];
                 };
             };
         };
@@ -8075,12 +8113,13 @@ export interface operations {
                     "application/json": components["schemas"]["ProposalErrorDto"];
                 };
             };
+            /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED（携带 limit/activeCount）或 PROPOSAL_INVALID_TRANSITION */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProposalErrorDto"];
+                    "application/json": components["schemas"]["ProposalLimitErrorDto"];
                 };
             };
         };

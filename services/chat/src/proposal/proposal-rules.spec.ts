@@ -224,4 +224,45 @@ describe("proposal-rules", () => {
 			"caps.maxAllocatable",
 		]);
 	});
+
+	it("property (N-13): computeFieldDiff 与 computePreviewDiff 满足自反零差与不可变对称不变量", () => {
+		const amountArb = fc
+			.integer({ min: 100, max: 1_000_000 })
+			.map((n) => `${n}.0000`);
+		fc.assert(
+			fc.property(
+				amountArb,
+				amountArb,
+				fc.integer({ min: 1, max: 30 }),
+				fc.constantFrom("conservative", "balanced", "aggressive"),
+				(targetAmount, allocatedAmount, prepLeadDays, pacePreference) => {
+					const input = {
+						targetCurrency: "USD",
+						targetAmount,
+						allocatedAmount,
+						expectUseDate: "2030-05-01T00:00:00.000Z",
+						prepLeadDays,
+						pacePreference,
+					};
+					expect(computeFieldDiff(input, input)).toEqual({});
+
+					const snap = {
+						kind: "PLAN_CREATE",
+						targetAmount,
+						allocatedAmount,
+						latestPrepDate: "2030-04-28T00:00:00.000Z",
+						caps: {
+							allocatableBalance: targetAmount,
+							maxAllocatable: targetAmount,
+						},
+						installments: [
+							{ seq: 1, scheduledAt: "2030-04-28T00:00:00.000Z", amount: targetAmount },
+						],
+					};
+					expect(computePreviewDiff(snap, snap)).toEqual([]);
+				},
+			),
+			{ numRuns: 100 },
+		);
+	});
 });

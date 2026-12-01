@@ -273,7 +273,8 @@ export default [
       ],
     },
   },
-  // Goal #7 W41 架构隔离：ai/ 只消费只读预览与 ProposalService，禁止引入提案/业务控制器绕过 HTTP 守卫
+  // Goal #7 W41 架构隔离：ai/ 只消费只读预览与 ProposalService，禁止引入提案/业务控制器绕过 HTTP 守卫，
+  // 且禁止在 ai/ 中直接调用业务 Service 写账本方法（create/createInTx/adjust/adjustInTx/complete/cancel）
   {
     files: ['services/chat/src/ai/**/*.ts'],
     rules: {
@@ -284,20 +285,29 @@ export default [
             {
               group: [
                 '**/proposal/*.controller',
-                '**/proposal/*.controller.ts',
+                '**/proposal/*.controller.*',
                 '**/plan/*.controller',
-                '**/plan/*.controller.ts',
+                '**/plan/*.controller.*',
                 '**/transaction/*.controller',
-                '**/transaction/*.controller.ts',
+                '**/transaction/*.controller.*',
                 '**/usage/*.controller',
-                '**/usage/*.controller.ts',
+                '**/usage/*.controller.*',
                 '**/correction/*.controller',
-                '**/correction/*.controller.ts',
+                '**/correction/*.controller.*',
               ],
               message:
                 '[架构红线] ai/ 禁止直接引入提案或业务控制器（只能通过只读预览与 ProposalService 创建 PENDING 提案）。',
             },
           ],
+        },
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            "CallExpression[callee.property.name=/^(create|createInTx|adjust|adjustInTx|complete|cancel)$/][callee.object.property.name=/^(planService|transactionService|usageService|correctionService)$/], CallExpression[callee.property.name=/^(create|createInTx|adjust|adjustInTx|complete|cancel)$/][callee.object.name=/^(planService|transactionService|usageService|correctionService)$/]",
+          message:
+            '[架构红线] ai/ 禁止绕过人类确认直接调用业务写账本方法（create/createInTx/adjust/adjustInTx/complete/cancel），必须经 ProposalService 生成待确认提案。',
         },
       ],
     },
@@ -323,6 +333,9 @@ export default [
                 '**/src/plan',
                 '**/src/plan/**',
                 '**/plan/**',
+                '**/src/proposal',
+                '**/src/proposal/**',
+                '**/proposal/**',
                 '**/src/transaction',
                 '**/src/transaction/**',
                 '**/transaction/**',
@@ -380,6 +393,9 @@ export default [
                 '**/src/plan',
                 '**/src/plan/**',
                 '**/plan/**',
+                '**/src/proposal',
+                '**/src/proposal/**',
+                '**/proposal/**',
                 '**/src/transaction',
                 '**/src/transaction/**',
                 '**/transaction/**',

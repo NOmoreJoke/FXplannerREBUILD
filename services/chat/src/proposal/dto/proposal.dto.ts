@@ -282,3 +282,46 @@ export class ProposalErrorDto {
 	@ApiProperty({ description: "错误描述", type: String })
 	message!: string;
 }
+
+export class ProposalStaleDataDto {
+	@ApiProperty({
+		description: "漂移原因",
+		enum: ["LEDGER_DRIFT", "TARGET_CHANGED", "QUOTE_EXPIRED"],
+		type: String,
+	})
+	reason!: string;
+
+	@ApiProperty({
+		description: "新旧预览差异列表",
+		type: [ProposalPreviewDiffItemDto],
+	})
+	diff!: ProposalPreviewDiffItemDto[];
+
+	@ApiProperty({ description: "刷新后的最新试算预览快照", type: Object })
+	refreshedPreview!: Record<string, unknown>;
+
+	@ApiProperty({
+		description: "刷新后的账本基准修订号 { [currencyCode]: revisionString }",
+		type: "object",
+		additionalProperties: { type: "string" },
+	})
+	baseRevisions!: Record<string, string>;
+}
+
+export class ProposalStaleErrorDto extends ProposalErrorDto {
+	@ApiProperty({ description: "409 PROPOSAL_STALE 漂移详情", type: ProposalStaleDataDto })
+	data!: ProposalStaleDataDto;
+}
+
+export class ProposalLimitDataDto {
+	@ApiProperty({ description: "活跃预演单上限（默认 20）", type: Number })
+	limit!: number;
+
+	@ApiProperty({ description: "当前活跃预演单数量", type: Number })
+	activeCount!: number;
+}
+
+export class ProposalLimitErrorDto extends ProposalErrorDto {
+	@ApiProperty({ description: "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情", type: ProposalLimitDataDto })
+	data!: ProposalLimitDataDto;
+}

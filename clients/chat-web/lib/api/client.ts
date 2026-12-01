@@ -153,6 +153,14 @@ export function isExpectedControlFlowApiError(
 	code?: string,
 ): boolean {
 	if (status === 409 && code === "ONBOARDING_NOT_COMPLETED") return true;
+	if (
+		status === 409 &&
+		(code === "PROPOSAL_STALE" ||
+			code === "PROPOSAL_INVALID_TRANSITION" ||
+			code === "PROPOSAL_ACTIVE_LIMIT_EXCEEDED")
+	) {
+		return true;
+	}
 	if (status === 403 && isDataRequestLockCode(code)) return true;
 	if (status === 403 && code === "PERMISSION_DENIED") return true;
 	if (status === 400 && code === "ORGANIZATION_REQUIRED") return true;

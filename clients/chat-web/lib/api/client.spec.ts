@@ -96,6 +96,23 @@ describe("apiClient & isExpectedControlFlowApiError", () => {
 			apiClient("/transactions", { method: "POST", body: "{}" }),
 		).rejects.toBeInstanceOf(ApiError);
 		expect(captureApiErrorMock).not.toHaveBeenCalled();
+
+		for (const proposalCode of [
+			"PROPOSAL_STALE",
+			"PROPOSAL_INVALID_TRANSITION",
+			"PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+		]) {
+			fetchMock.mockResolvedValueOnce(
+				Response.json({ code: proposalCode, message: "control" }, { status: 409 }),
+			);
+			await expect(
+				apiClient("/organizations/current/proposals/p1/confirm", {
+					method: "POST",
+					body: "{}",
+				}),
+			).rejects.toBeInstanceOf(ApiError);
+		}
+		expect(captureApiErrorMock).not.toHaveBeenCalled();
 	});
 
 	it("非预期 HTTP 4xx/5xx 正常上报 captureApiError", async () => {
