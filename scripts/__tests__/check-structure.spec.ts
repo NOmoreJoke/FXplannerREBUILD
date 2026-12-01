@@ -47,7 +47,7 @@ describe('checkRepositoryStructure', () => {
       )
       .replace(
         '变更文档 `changes/product-harness-agent/`',
-        '变更文档 `changes/product-harness-agent/`；`clients/chat-web/components/business/collab/`',
+        '变更文档 `changes/product-harness-agent/`；`clients/chat-web/components/business/nonexistent-future-collab/`',
       );
 
     const errors = checkRepositoryStructure({
@@ -57,7 +57,7 @@ describe('checkRepositoryStructure', () => {
 
     expect(errors.some((e) => e.includes('services/chat/src/nonexistent-future-module'))).toBe(true);
     expect(errors.some((e) => e.includes('nonexistent-future-gate'))).toBe(true);
-    expect(errors.some((e) => e.includes('clients/chat-web/components/business/collab'))).toBe(
+    expect(errors.some((e) => e.includes('clients/chat-web/components/business/nonexistent-future-collab'))).toBe(
       true,
     );
   });

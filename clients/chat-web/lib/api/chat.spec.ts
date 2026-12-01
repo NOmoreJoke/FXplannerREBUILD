@@ -619,4 +619,53 @@ describe("streamMessage（fetch + 响应校验协议）", () => {
 			},
 		]);
 	});
+
+	it("Stage 1 增量帧（step / proposal / stage_signal / verification）按协议解析，畸形载荷静默跳过", async () => {
+		const sampleProposal = {
+			id: "prop-1",
+			organizationId: "org-1",
+			kind: "PLAN_CREATE",
+			status: "PENDING",
+			inputPayload: {},
+			previewSnapshot: {},
+			baseRevisions: { USD: "1" },
+			expiresAt: "2026-12-03T00:00:00.000Z",
+			createdAt: "2026-12-02T00:00:00.000Z",
+		};
+		const body = streamFromChunks([
+			frame("step", { step: 1, label: "理解问题并检查权限", state: "running" }) +
+				frame("step", { step: 99, label: "invalid", state: "running" }) +
+				frame("proposal", sampleProposal) +
+				frame("stage_signal", {
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "活跃预演单已达上限",
+					meta: { limit: 20 },
+				}) +
+				frame("verification", { layer: "deterministic_rule", fallbackUsed: false }),
+		]);
+		const events = await collect(parseSseStream(body));
+		expect(events).toEqual([
+			{
+				type: "step",
+				step: 1,
+				label: "理解问题并检查权限",
+				state: "running",
+			},
+			{ type: "proposal", proposal: sampleProposal },
+			{
+				type: "stage_signal",
+				signal: {
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "活跃预演单已达上限",
+					meta: { limit: 20 },
+				},
+			},
+			{
+				type: "verification",
+				verification: { layer: "deterministic_rule", fallbackUsed: false },
+			},
+		]);
+	});
 });

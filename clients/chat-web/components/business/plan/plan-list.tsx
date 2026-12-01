@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { CircleAlert, Plus } from "lucide-react";
+import { CircleAlert, Plus, Sparkles } from "lucide-react";
 import Decimal from "decimal.js";
 import type { PlanDetail, PlanListItem } from "@/lib/api/contract";
 import { Badge } from "@/components/ui/badge";
@@ -76,10 +76,12 @@ export function PlanList({
 	// 「新建计划」入口需 plan.create（Viewer 不显示，而不是点进去吃 403）
 	const { can } = useOrganizationCapabilities();
 	const canCreate = can("plan.create");
+	const canZhiheDraftCreate =
+		canCreate && can("agent.use") && can("agent.draft");
 
 	return (
 		<div className="mx-auto max-w-5xl px-8 py-6">
-			<header className="mb-6 flex items-center justify-between">
+			<header className="mb-6 flex flex-wrap items-center justify-between gap-3">
 				<div>
 					<h1 className="text-xl font-bold text-foreground">换汇计划</h1>
 					<p className="mt-1 text-sm text-muted-foreground">
@@ -87,16 +89,31 @@ export function PlanList({
 					</p>
 				</div>
 				{canCreate ? (
-					<Link
-						href="/plans/new"
-						data-testid="plan-create-entry"
-						className={buttonVariants({
-							className: "bg-ink-900 text-white hover:bg-ink-900/90",
-						})}
-					>
-						<Plus className="size-4" />
-						新建计划
-					</Link>
+					<div className="flex flex-wrap items-center gap-2">
+						{canZhiheDraftCreate ? (
+							<Link
+								href="/chat?ctx=home:plans&intent=plan_create&return=/plans"
+								data-testid="plan-list-zhihe-entry"
+								className={buttonVariants({
+									variant: "outline",
+									className: "border-fact bg-surface-paper text-ink-800 hover:bg-neutral-note",
+								})}
+							>
+								<Sparkles className="size-4 text-brand" />
+								让知禾帮你规划
+							</Link>
+						) : null}
+						<Link
+							href="/plans/new"
+							data-testid="plan-create-entry"
+							className={buttonVariants({
+								className: "bg-ink-900 text-white hover:bg-ink-900/90",
+							})}
+						>
+							<Plus className="size-4" />
+							新建计划
+						</Link>
+					</div>
 				) : null}
 			</header>
 

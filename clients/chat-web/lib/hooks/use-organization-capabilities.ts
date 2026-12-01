@@ -85,6 +85,10 @@ export interface OrganizationCapabilities {
 	ledgerStartedAt: string | null;
 	/** 组织数据请求锁摘要；未知为 null */
 	dataRequestLock: OrganizationLock | null;
+	/** 当前组织活跃成员数；未选组织 / 加载中 / 失败为 null（Solo-First vs Team-on-Demand） */
+	memberCount: number | null;
+	/** 多人工作台标记（严格 > 1；未知或单人均为 false） */
+	isTeamWorkspace: boolean;
 	/** 存在进行中的组织 CLEAR / DELETION（导出不锁） */
 	isDataLocked: boolean;
 	/**
@@ -130,6 +134,10 @@ export function useOrganizationCapabilities(): OrganizationCapabilities {
 			baseCurrency: current?.baseCurrency ?? null,
 			ledgerStartedAt: current?.ledgerStartedAt ?? null,
 			dataRequestLock: current?.dataRequestLock ?? null,
+			memberCount:
+				typeof current?.memberCount === "number" ? current.memberCount : null,
+			isTeamWorkspace:
+				typeof current?.memberCount === "number" && current.memberCount > 1,
 			isDataLocked,
 			isDeletionLocked: isDataLocked && current?.dataRequestLock.type === "DELETION",
 		}),

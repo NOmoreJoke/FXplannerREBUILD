@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { AiPlanDraft } from "@/lib/api/chat";
+import type {
+	AiPlanDraft,
+	ZhiheStageSignal,
+	ZhiheStepEvent,
+	ZhiheVerification,
+} from "@/lib/api/chat";
+import type { ProposalView } from "@/lib/api/proposals";
 
 /**
  * 聊天工作台运行时状态（ai-assistant 方案 §5.2）。
@@ -31,6 +37,18 @@ interface ChatStore {
 	streamTexts: Record<string, string>;
 	/** 各会话流式中最近一次草稿建议卡片（done 收敛后随消息落库） */
 	streamDrafts: Record<string, AiPlanDraft | null>;
+	/** Stage 1 知禾 3 步实时进度条（按会话 id 分桶，endStream 时清空） */
+	streamSteps: Record<string, ZhiheStepEvent[]>;
+	/** Stage 1 本轮产出的预演单（保留至下一轮发送或切会话） */
+	streamProposals: Record<string, ProposalView | null>;
+	/** Stage 1 本轮检视台信号（limit/noperm/onboarding/org_tools_disabled） */
+	streamStageSignals: Record<string, ZhiheStageSignal | null>;
+	/** Stage 1 确定性规则引擎校验回执 */
+	streamVerifications: Record<string, ZhiheVerification | null>;
+	/** 右侧检视台当前选中的预演单 id */
+	selectedProposalId: string | null;
+	/** 记忆最近一次账本路由（仅内存态，切回「账本」模式时直达） */
+	lastLedgerPath: string;
 	/** 正在执行工具查询的会话 id 集合 */
 	toolActiveIds: string[];
 	/** 各会话当前正在执行的工具名（未执行为 null） */
@@ -54,6 +72,15 @@ interface ChatStore {
 	endStream: (id: string | null) => void;
 	appendStreamText: (id: string, delta: string) => void;
 	setStreamDraft: (id: string, draft: AiPlanDraft | null) => void;
+	upsertStreamStep: (id: string, step: ZhiheStepEvent) => void;
+	setStreamProposal: (id: string, proposal: ProposalView | null) => void;
+	setStreamStageSignal: (id: string, signal: ZhiheStageSignal | null) => void;
+	setStreamVerification: (
+		id: string,
+		verification: ZhiheVerification | null,
+	) => void;
+	setSelectedProposalId: (id: string | null) => void;
+	setLastLedgerPath: (path: string) => void;
 	setToolActive: (id: string, active: boolean, toolName?: string) => void;
 	setError: (id: string, message: string | null) => void;
 	setNewChatError: (message: string | null) => void;
@@ -76,6 +103,12 @@ export const useChatStore = create<ChatStore>()(
 			creatingStream: false,
 			streamTexts: {},
 			streamDrafts: {},
+			streamSteps: {},
+			streamProposals: {},
+			streamStageSignals: {},
+			streamVerifications: {},
+			selectedProposalId: null,
+			lastLedgerPath: "/home",
 			toolActiveIds: [],
 			activeTools: {},
 			errors: {},
@@ -89,8 +122,28 @@ export const useChatStore = create<ChatStore>()(
 			beginStream: (id) =>
 				set((state) => {
 					if (id === null) return { creatingStream: true };
-					if (state.streamingIds.includes(id)) return {};
-					return { streamingIds: [...state.streamingIds, id] };
+					const streamSteps = { ...state.streamSteps, [id]: [] };
+					const streamStageSignals = {
+						...state.streamStageSignals,
+						[id]: null,
+					};
+					const streamVerifications = {
+						...state.streamVerifications,
+						[id]: null,
+					};
+					const streamProposals = {
+						...state.streamProposals,
+						[id]: null,
+					};
+					return {
+						...(state.streamingIds.includes(id)
+							? {}
+							: { streamingIds: [...state.streamingIds, id] }),
+						streamSteps,
+						streamStageSignals,
+						streamVerifications,
+						streamProposals,
+					};
 				}),
 
 			promoteStream: (id) =>
@@ -109,6 +162,8 @@ export const useChatStore = create<ChatStore>()(
 							delete streamTexts[id];
 							const streamDrafts = { ...state.streamDrafts };
 							delete streamDrafts[id];
+							const streamSteps = { ...state.streamSteps };
+							delete streamSteps[id];
 							const activeTools = { ...state.activeTools };
 							delete activeTools[id];
 							return {
@@ -118,6 +173,7 @@ export const useChatStore = create<ChatStore>()(
 								),
 								streamTexts,
 								streamDrafts,
+								streamSteps,
 								activeTools,
 							};
 						}),
@@ -134,6 +190,41 @@ export const useChatStore = create<ChatStore>()(
 				set((state) => ({
 					streamDrafts: { ...state.streamDrafts, [id]: draft },
 				})),
+
+			upsertStreamStep: (id, nextStep) =>
+				set((state) => {
+					const existing = state.streamSteps[id] ?? [];
+					const idx = existing.findIndex((item) => item.step === nextStep.step);
+					const updated =
+						idx === -1
+							? [...existing, nextStep].sort((a, b) => a.step - b.step)
+							: existing.map((item, i) => (i === idx ? nextStep : item));
+					return {
+						streamSteps: { ...state.streamSteps, [id]: updated },
+					};
+				}),
+
+			setStreamProposal: (id, proposal) =>
+				set((state) => ({
+					streamProposals: { ...state.streamProposals, [id]: proposal },
+				})),
+
+			setStreamStageSignal: (id, signal) =>
+				set((state) => ({
+					streamStageSignals: { ...state.streamStageSignals, [id]: signal },
+				})),
+
+			setStreamVerification: (id, verification) =>
+				set((state) => ({
+					streamVerifications: {
+						...state.streamVerifications,
+						[id]: verification,
+					},
+				})),
+
+			setSelectedProposalId: (selectedProposalId) => set({ selectedProposalId }),
+
+			setLastLedgerPath: (lastLedgerPath) => set({ lastLedgerPath }),
 
 			setToolActive: (id, active, toolName) =>
 				set((state) => {
@@ -173,6 +264,12 @@ export const useChatStore = create<ChatStore>()(
 					creatingStream: false,
 					streamTexts: {},
 					streamDrafts: {},
+					streamSteps: {},
+					streamProposals: {},
+					streamStageSignals: {},
+					streamVerifications: {},
+					selectedProposalId: null,
+					lastLedgerPath: "/home",
 					toolActiveIds: [],
 					activeTools: {},
 					errors: {},

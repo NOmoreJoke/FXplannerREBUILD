@@ -204,6 +204,8 @@ function DetailHeader({
 	const canAdjust = can("plan.adjust");
 	const canRecordUsage = can("usage.create");
 	const canRecordTransaction = can("transaction.create");
+	const canZhiheAdjust =
+		plan.canModify && canAdjust && can("agent.use") && can("agent.draft");
 	// 计划处于可操作状态（任一 canXxx 为真）但角色无权 → 明确告知只读，而不是只剩一个空按钮区
 	const isReadOnly =
 		!canAdjust &&
@@ -280,6 +282,20 @@ function DetailHeader({
 								href={`/transactions/new?planId=${plan.id}&currency=${plan.targetCurrency}`}
 							>
 								录入买入
+							</Link>
+						</Button>
+					) : null}
+					{canZhiheAdjust ? (
+						<Button
+							asChild
+							variant="outline"
+							className="border-fact bg-surface-paper text-ink-800 hover:bg-neutral-note"
+						>
+							<Link
+								href={`/chat?ctx=plan:${plan.id}&intent=plan_adjust&return=/plans/${plan.id}`}
+								data-testid="plan-detail-zhihe-entry"
+							>
+								和知禾调整
 							</Link>
 						</Button>
 					) : null}
