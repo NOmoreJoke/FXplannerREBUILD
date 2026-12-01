@@ -12,8 +12,14 @@ import {
 	Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { ZhiheStageSignal, ZhiheStepEvent } from "@/lib/api/chat";
-import type { ProposalView } from "@/lib/api/proposals";
+import { ApiError } from "@/lib/api/client";
+import type {
+	ZhiheStageSignal,
+	ZhiheStepEvent,
+	ZhiheVerification,
+} from "@/lib/api/chat";
+import type { ProposalStaleData, ProposalView } from "@/lib/api/proposals";
+import { safeRedirectPath } from "@/lib/auth/safe-redirect-path";
 import { useOrganizationCapabilities } from "@/lib/hooks/use-organization-capabilities";
 import {
 	selectActiveProposals,
@@ -26,14 +32,17 @@ export interface ProposalStageProps {
 	proposals: readonly ProposalView[];
 	selectedProposalId: string | null;
 	onSelectProposal: (id: string) => void;
+	onClearStageSignal?: () => void;
 	anyStreaming: boolean;
 	streamSteps: readonly ZhiheStepEvent[];
 	streamProposal: ProposalView | null;
 	streamStageSignal: ZhiheStageSignal | null;
+	streamVerification?: ZhiheVerification | null;
 	streamError: string | null;
 	orgToolsEnabled: boolean;
 	activeLimit: number;
 	onQuickPrompt?: (prompt: string) => void;
+	onRetryLastError?: () => void;
 }
 
 const DEFAULT_PROMPTS = [
@@ -46,22 +55,26 @@ const DEFAULT_PROMPTS = [
  * 知禾存折检视台（Stage 1 · W43；design-harness/components/screens/collab-proposal-stage.md）。
  *
  * 覆盖全 11 态：idle / running(3 步进度条) / pending / stale / confirmed /
- * expired / invalidated / legacy / limit(20 满批量清理) / noperm / error。
+ * dismissed / superseded / expired / invalidated / legacy / limit(20 满批量清理) /
+ * noperm / onboarding_required / org_tools_disabled / error。
  */
 export function ProposalStage({
 	proposals,
 	selectedProposalId,
 	onSelectProposal,
+	onClearStageSignal,
 	anyStreaming,
 	streamSteps,
 	streamProposal,
 	streamStageSignal,
+	streamVerification = null,
 	streamError,
 	orgToolsEnabled,
 	activeLimit,
 	onQuickPrompt,
+	onRetryLastError,
 }: ProposalStageProps) {
-	const { can, onboardingCompleted, isTeamWorkspace } =
+	const { can, onboardingCompleted, isTeamWorkspace, baseCurrency } =
 		useOrganizationCapabilities();
 	const canDraft = can("agent.draft");
 	const activeProposals = selectActiveProposals(proposals);
@@ -71,6 +84,10 @@ export function ProposalStage({
 		activeCount: number;
 	} | null>(null);
 	const [checkedIds, setCheckedIds] = useState<string[]>([]);
+	const [batchError, setBatchError] = useState<string | null>(null);
+	const [staleByProposalId, setStaleByProposalId] = useState<
+		Record<string, ProposalStaleData>
+	>({});
 	const batchDismiss = useBatchDismissProposals();
 
 	const activeSelectedId =
@@ -87,10 +104,23 @@ export function ProposalStage({
 			: null) ??
 		null;
 
+	const remainingActiveCount = displayedProposal
+		? activeProposals.filter((p) => p.id !== displayedProposal.id).length
+		: activeProposals.length;
+
+	// 一旦清理后活跃数低于上限，自动退出 20-cap 粘滞状态
+	const isUnderLimitAfterCleanup = activeProposals.length < activeLimit;
 	const isLimitSignal =
-		streamStageSignal?.state === "limit" || limitModeManual !== null;
+		limitModeManual !== null ||
+		(streamStageSignal?.state === "limit" && !isUnderLimitAfterCleanup);
 	const showThinking =
 		anyStreaming && streamSteps.length > 0 && streamProposal === null;
+
+	const handleSelectFromQueue = (id: string) => {
+		setLimitModeManual(null);
+		onClearStageSignal?.();
+		onSelectProposal(id);
+	};
 
 	const toggleChecked = (id: string) => {
 		setCheckedIds((prev) =>
@@ -99,11 +129,27 @@ export function ProposalStage({
 	};
 
 	const handleBatchDismiss = async () => {
-		if (checkedIds.length === 0) return;
-		await batchDismiss.mutateAsync(checkedIds);
-		setCheckedIds([]);
-		setLimitModeManual(null);
+		if (!canDraft || checkedIds.length === 0) return;
+		setBatchError(null);
+		try {
+			await batchDismiss.mutateAsync(checkedIds);
+			setCheckedIds([]);
+			setLimitModeManual(null);
+			onClearStageSignal?.();
+		} catch (error: unknown) {
+			setBatchError(
+				error instanceof ApiError && error.message
+					? error.message
+					: "批量收起失败，请稍后重试（你的账本没有任何变化）",
+			);
+		}
 	};
+
+	const signalRedirectRaw = streamStageSignal?.meta?.safeRedirect;
+	const signalRedirect =
+		typeof signalRedirectRaw === "string"
+			? safeRedirectPath(signalRedirectRaw)
+			: undefined;
 
 	return (
 		<aside
@@ -122,11 +168,11 @@ export function ProposalStage({
 				</span>
 			</div>
 
-			{/* B1 条件队列栏：活跃 >= 2 显示，<= 1 完全隐藏 */}
+			{/* B1 条件队列栏：活跃 >= 2 始终保持可见切换（不因 signal/error 失联），<= 1 完全隐藏 */}
 			<ProposalQueueBar
 				proposals={activeProposals}
 				selectedId={activeSelectedId}
-				onSelect={onSelectProposal}
+				onSelect={handleSelectFromQueue}
 			/>
 
 			<div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -166,7 +212,10 @@ export function ProposalStage({
 						className="space-y-4 rounded-2xl border border-caution bg-caution p-5 text-caution"
 					>
 						<div className="flex items-start gap-2">
-							<AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+							<AlertCircle
+								className="mt-0.5 size-4 shrink-0"
+								aria-hidden="true"
+							/>
 							<div>
 								<h3 className="text-sm font-semibold">
 									活跃预演单已达 {limitModeManual?.limit ?? activeLimit} 条上限
@@ -178,7 +227,17 @@ export function ProposalStage({
 							</div>
 						</div>
 
-						{activeProposals.length > 0 ? (
+						{batchError ? (
+							<p
+								role="alert"
+								data-testid="limit-batch-error"
+								className="rounded-lg border border-danger bg-danger px-3 py-2 text-xs text-danger"
+							>
+								{batchError}
+							</p>
+						) : null}
+
+						{activeProposals.length > 0 && canDraft ? (
 							<div className="space-y-2 rounded-xl border border-caution bg-surface-fact p-3 text-ink-800">
 								{activeProposals.map((item) => {
 									const checked = checkedIds.includes(item.id);
@@ -261,14 +320,33 @@ export function ProposalStage({
 								<p className="text-[11px] text-ink-500">
 									你的正式账本没有任何变化。
 								</p>
-								{streamStageSignal.state === "onboarding_required" ? (
-									<Link
-										href="/onboarding"
-										className="mt-2 inline-block rounded-lg bg-ink-900 px-3 py-1.5 text-xs font-medium text-white"
-									>
-										前往首次建账
-									</Link>
-								) : null}
+								<div className="flex flex-wrap items-center gap-2 pt-1">
+									{streamStageSignal.state === "onboarding_required" ? (
+										<Link
+											href="/onboarding"
+											className="inline-block rounded-lg bg-ink-900 px-3 py-1.5 text-xs font-medium text-white"
+										>
+											前往首次建账
+										</Link>
+									) : signalRedirect ? (
+										<Link
+											href={signalRedirect}
+											data-testid="proposal-signal-redirect"
+											className="inline-block rounded-lg bg-ink-900 px-3 py-1.5 text-xs font-medium text-white"
+										>
+											前往对应页面操作
+										</Link>
+									) : null}
+									{activeProposals.length > 0 ? (
+										<button
+											type="button"
+											onClick={() => onClearStageSignal?.()}
+											className="text-xs text-ink-600 underline"
+										>
+											查看待核对预演单（{activeProposals.length}）
+										</button>
+									) : null}
+								</div>
 							</div>
 						</div>
 					</div>
@@ -278,16 +356,30 @@ export function ProposalStage({
 						className="rounded-2xl border border-danger bg-danger p-5 text-danger"
 					>
 						<div className="flex items-start gap-2">
-							<CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-							<div className="space-y-1.5">
+							<CircleAlert
+								className="mt-0.5 size-4 shrink-0"
+								aria-hidden="true"
+							/>
+							<div className="space-y-2">
 								<h3 className="text-sm font-semibold">
 									还没有生成预演单，你的账本没有任何变化
 								</h3>
 								<p className="text-xs leading-relaxed">{streamError}</p>
-								<div className="pt-2">
+								<div className="flex flex-wrap items-center gap-2 pt-1">
+									{onRetryLastError ? (
+										<Button
+											type="button"
+											size="sm"
+											data-testid="proposal-stage-error-retry"
+											onClick={onRetryLastError}
+											className="bg-ink-900 text-xs text-white hover:bg-ink-900/90"
+										>
+											重新试算
+										</Button>
+									) : null}
 									<Link
 										href="/plans/new"
-										className="inline-block rounded-lg bg-ink-900 px-3 py-1.5 text-xs font-medium text-white"
+										className="inline-block rounded-lg border border-fact bg-surface-fact px-3 py-1.5 text-xs font-medium text-ink-800"
 									>
 										去常规表单手动记一笔
 									</Link>
@@ -296,19 +388,68 @@ export function ProposalStage({
 						</div>
 					</div>
 				) : displayedProposal !== null ? (
-					<ProposalCard
-						key={`${displayedProposal.id}-${displayedProposal.status}-${displayedProposal.resolvedAt ?? ""}`}
-						proposal={displayedProposal}
-						onLimitExceeded={(limit, activeCount) =>
-							setLimitModeManual({ limit, activeCount })
-						}
-						onSelectProposal={onSelectProposal}
-					/>
+					<div className="space-y-2.5">
+						<ProposalCard
+							key={displayedProposal.id}
+							proposal={displayedProposal}
+							persistedStaleDetail={staleByProposalId[displayedProposal.id] ?? null}
+							remainingActiveCount={remainingActiveCount}
+							onStaleDetected={(id, detail) =>
+								setStaleByProposalId((prev) => ({ ...prev, [id]: detail }))
+							}
+							onClearStale={(id) =>
+								setStaleByProposalId((prev) => {
+									if (!(id in prev)) return prev;
+									const next = { ...prev };
+									delete next[id];
+									return next;
+								})
+							}
+							onLimitExceeded={(limit, activeCount) =>
+								setLimitModeManual({ limit, activeCount })
+							}
+							onSelectProposal={handleSelectFromQueue}
+							onGoNextActive={() => {
+								const nextActive = activeProposals.find(
+									(item) => item.id !== displayedProposal.id,
+								);
+								if (nextActive) {
+									handleSelectFromQueue(nextActive.id);
+								}
+							}}
+						/>
+						{streamVerification ? (
+							<div
+								data-testid="proposal-verification-badge"
+								className="flex items-center justify-end gap-1 text-[11px] text-ink-500"
+							>
+								<Check className="size-3 text-brand" aria-hidden="true" />
+								<span>
+									已通过确定性规则核验
+									{streamVerification.fallbackUsed ? "（事实模板收敛）" : ""}
+								</span>
+							</div>
+						) : null}
+					</div>
 				) : (
 					<div
 						data-testid="proposal-stage-idle"
 						className="space-y-4 rounded-2xl border border-fact bg-surface-fact p-5"
 					>
+						<div className="rounded-xl border border-fact bg-neutral-note p-3 text-xs">
+							<div className="flex items-center justify-between gap-2">
+								<span className="font-medium text-ink-900">账本实况简报</span>
+								<span className="text-[11px] text-ink-500">
+									真实余额与进度 · 非估计值
+								</span>
+							</div>
+							<p className="mt-1 text-[11px] text-ink-600">
+								{onboardingCompleted
+									? `本位币：${baseCurrency ?? "CNY"} · 当前暂无待核对预演单`
+									: "尚未完成首次建账，建账后可按真实余额试算计划缺口"}
+							</p>
+						</div>
+
 						<div className="space-y-1.5">
 							<h3 className="font-serif text-base font-medium text-ink-900">
 								先试算，确认再记入账本

@@ -100,12 +100,14 @@ vi.mock("@/lib/stores/chat-store", () => ({
 			streamingIds: string[];
 			selectedProposalId: string | null;
 			setSelectedProposalId: (id: string | null) => void;
+			setStreamStageSignal: (id: string, signal: unknown) => void;
 		}) => unknown,
 	) =>
 		selector({
 			streamingIds: [],
 			selectedProposalId: null,
 			setSelectedProposalId: vi.fn(),
+			setStreamStageSignal: vi.fn(),
 		}),
 }));
 

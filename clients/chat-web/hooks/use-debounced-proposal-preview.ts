@@ -19,6 +19,9 @@ export interface UseDebouncedProposalPreviewOptions {
 
 export interface UseDebouncedProposalPreviewResult {
 	previewResult: ProposalPreviewEditResult | null;
+	/** 当前 previewResult 对应的序列化输入键，杜绝按钮展示旧金额却提交新参数 */
+	previewDraftKey: string | null;
+	currentDraftKey: string | null;
 	isPreviewing: boolean;
 	previewError: string | null;
 	resetPreview: () => void;
@@ -39,9 +42,12 @@ export function useDebouncedProposalPreview({
 }: UseDebouncedProposalPreviewOptions): UseDebouncedProposalPreviewResult {
 	const [previewResult, setPreviewResult] =
 		useState<ProposalPreviewEditResult | null>(null);
+	const [previewDraftKey, setPreviewDraftKey] = useState<string | null>(null);
 	const [isPreviewing, setIsPreviewing] = useState(false);
 	const [previewError, setPreviewError] = useState<string | null>(null);
 	const requestSeqRef = useRef(0);
+	const latestDraftRef = useRef<Record<string, unknown> | null>(draftPayload);
+	latestDraftRef.current = draftPayload;
 
 	const baselineKey = useMemo(
 		() => JSON.stringify(baselinePayload),
@@ -55,33 +61,44 @@ export function useDebouncedProposalPreview({
 	const resetPreview = useCallback(() => {
 		requestSeqRef.current += 1;
 		setPreviewResult(null);
+		setPreviewDraftKey(null);
 		setPreviewError(null);
 		setIsPreviewing(false);
 	}, []);
 
 	useEffect(() => {
-		if (!enabled || !draftPayload || draftKey === null || draftKey === baselineKey) {
+		const activeDraft = latestDraftRef.current;
+		if (
+			!enabled ||
+			!activeDraft ||
+			draftKey === null ||
+			draftKey === baselineKey
+		) {
+			requestSeqRef.current += 1;
 			setIsPreviewing(false);
 			setPreviewError(null);
-			if (draftKey === baselineKey) {
-				setPreviewResult(null);
-			}
+			setPreviewResult(null);
+			setPreviewDraftKey(null);
 			return;
 		}
 
+		// 新一轮防抖立刻清空上一轮试算结果，避免旧试算与新编辑错配
 		const seq = ++requestSeqRef.current;
 		const controller = new AbortController();
+		setPreviewResult(null);
+		setPreviewDraftKey(null);
 		setIsPreviewing(true);
 		setPreviewError(null);
 
 		const timer = setTimeout(() => {
 			void proposalsApi
-				.previewEdit(proposalId, draftPayload, controller.signal)
+				.previewEdit(proposalId, activeDraft, controller.signal)
 				.then((result) => {
 					if (controller.signal.aborted || requestSeqRef.current !== seq) {
 						return;
 					}
 					setPreviewResult(result);
+					setPreviewDraftKey(draftKey);
 					setIsPreviewing(false);
 				})
 				.catch((error: unknown) => {
@@ -91,6 +108,8 @@ export function useDebouncedProposalPreview({
 					if (error instanceof Error && error.name === "AbortError") {
 						return;
 					}
+					setPreviewResult(null);
+					setPreviewDraftKey(null);
 					setIsPreviewing(false);
 					setPreviewError(
 						error instanceof ApiError && error.message
@@ -104,10 +123,12 @@ export function useDebouncedProposalPreview({
 			clearTimeout(timer);
 			controller.abort();
 		};
-	}, [proposalId, enabled, draftKey, baselineKey, draftPayload, debounceMs]);
+	}, [proposalId, enabled, draftKey, baselineKey, debounceMs]);
 
 	return {
 		previewResult,
+		previewDraftKey,
+		currentDraftKey: draftKey,
 		isPreviewing,
 		previewError,
 		resetPreview,

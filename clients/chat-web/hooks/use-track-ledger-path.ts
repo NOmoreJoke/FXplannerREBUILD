@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { safeRedirectPath } from "@/lib/auth/safe-redirect-path";
+import { useActiveOrgId } from "@/lib/hooks/use-active-org";
 import { useChatStore } from "@/lib/stores/chat-store";
 
 const NON_LEDGER_PREFIXES = [
@@ -14,12 +15,19 @@ const NON_LEDGER_PREFIXES = [
 
 /**
  * 在用户浏览非对话区受保护路由时，记住最近一次账本路径；
- * 顶栏 `知禾协作 → 账本` 切换可直接回到原账本页面（仅内存态，兜底 /home）。
+ * 组织切换时将基线归位 `/home`，不让跨组织路由边界重挂载误记旧组织动态详情页（如 /plans/<oldId>）。
  */
 export function useTrackLedgerPath(pathname: string): void {
+	const orgId = useActiveOrgId();
+	const prevOrgIdRef = useRef<string | null>(orgId);
 	const setLastLedgerPath = useChatStore((s) => s.setLastLedgerPath);
 
 	useEffect(() => {
+		if (prevOrgIdRef.current !== orgId) {
+			prevOrgIdRef.current = orgId;
+			setLastLedgerPath("/home");
+			return;
+		}
 		const safe = safeRedirectPath(pathname);
 		if (!safe) return;
 		if (
@@ -30,5 +38,5 @@ export function useTrackLedgerPath(pathname: string): void {
 			return;
 		}
 		setLastLedgerPath(safe);
-	}, [pathname, setLastLedgerPath]);
+	}, [orgId, pathname, setLastLedgerPath]);
 }

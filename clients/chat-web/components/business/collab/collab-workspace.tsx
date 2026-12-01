@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import { ArrowLeft, Info, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { ArrowLeft, Info } from "lucide-react";
 import { PageLoading } from "@/components/base";
 import { ChatInput } from "@/components/business/chat/chat-input";
 import { ConversationList } from "@/components/business/chat/conversation-list";
@@ -53,7 +53,7 @@ function isAiServiceUnavailableError(error: unknown): boolean {
  *   `chat-org-tools-status` / `chat-service-unavailable` / `chat-error` / `message-*`）；
  * - 桌面 1440px：左会话侧栏 + 中对话流 + 右备款检视台；
  * - 移动 390px：顶部「对话 | 预演单」分段切换条，杜绝水平溢出；
- * - 解析 `?ctx=&intent=&return=` 轻量入口并携带至流式请求。
+ * - 解析 `?ctx=&intent=&return=` 轻量入口并携带至当前课题流式请求，支持手动清除锚点。
  */
 export function CollabWorkspace() {
 	const searchParams = useSearchParams();
@@ -65,6 +65,7 @@ export function CollabWorkspace() {
 	const streamingIds = useChatStore((s) => s.streamingIds);
 	const selectedProposalId = useChatStore((s) => s.selectedProposalId);
 	const setSelectedProposalId = useChatStore((s) => s.setSelectedProposalId);
+	const setStreamStageSignal = useChatStore((s) => s.setStreamStageSignal);
 
 	const modelsQuery = useModels();
 	const currentOrgQuery = useCurrentOrganization();
@@ -73,10 +74,14 @@ export function CollabWorkspace() {
 	const proposalSummaryQuery = useProposalSummary();
 
 	const [mobilePane, setMobilePane] = useState<"chat" | "stage">("chat");
+	const [contextDismissed, setContextDismissed] = useState(false);
+	const [lastSentPrompt, setLastSentPrompt] = useState<string | null>(null);
 
 	const isAiUnavailable = isAiServiceUnavailableError(conversations.error);
 	const aiUnavailableCode =
-		conversations.error instanceof ApiError ? conversations.error.code : undefined;
+		conversations.error instanceof ApiError
+			? conversations.error.code
+			: undefined;
 
 	const orgToolsEnabled = modelsQuery.data?.orgToolsEnabled ?? true;
 	const currentOrg = currentOrgQuery.data;
@@ -106,31 +111,44 @@ export function CollabWorkspace() {
 					? "组织只读与草稿工具已就绪"
 					: "组织只读问答模式";
 
+	const useUrlContext = !contextDismissed && collabContext.pageContextType !== null;
+
 	const handleSend = (content: string) => {
-		void chat.send(content, {
-			pageContextType: collabContext.pageContextType,
-			pageContextId: collabContext.pageContextId,
-			explicitIntent: collabContext.explicitIntent,
-		});
+		setLastSentPrompt(content);
+		void chat.send(
+			content,
+			useUrlContext
+				? {
+						pageContextType: collabContext.pageContextType,
+						pageContextId: collabContext.pageContextId,
+						explicitIntent: collabContext.explicitIntent,
+					}
+				: undefined,
+		);
 	};
 
-	const contextLabel = collabContext.pageContextType
-		? PAGE_CONTEXT_LABELS[collabContext.pageContextType]
-		: null;
+	const contextLabel =
+		useUrlContext && collabContext.pageContextType
+			? PAGE_CONTEXT_LABELS[collabContext.pageContextType]
+			: null;
 
 	return (
 		<div
 			data-testid="chat-page"
 			className="flex h-[calc(100vh-3.5rem)] min-h-[520px] flex-col overflow-hidden md:flex-row"
 		>
-			{/* 桌面端左侧会话栏 */}
 			<div className="hidden md:flex">
 				<ConversationList
 					items={conversations.data?.items ?? []}
 					activeId={chat.activeId}
 					streamingIds={streamingIds}
 					loading={conversations.isPending}
-					onSelect={chat.selectConversation}
+					onSelect={(id) => {
+						if (id === null) {
+							setContextDismissed(true);
+						}
+						chat.selectConversation(id);
+					}}
 					onDelete={(id) => {
 						deleteConversation.mutate(id, {
 							onSuccess: () => {
@@ -220,9 +238,17 @@ export function CollabWorkspace() {
 						{contextLabel ? (
 							<span
 								data-testid="collab-page-context-pill"
-								className="rounded-full border border-fact bg-surface-paper px-2.5 py-0.5 text-xs text-ink-700"
+								className="inline-flex items-center gap-1 rounded-full border border-fact bg-surface-paper px-2.5 py-0.5 text-xs text-ink-700"
 							>
-								来自：{contextLabel}
+								<span>来自：{contextLabel}</span>
+								<button
+									type="button"
+									aria-label="清除当前页面关联上下文"
+									onClick={() => setContextDismissed(true)}
+									className="rounded-full p-0.5 text-ink-500 hover:text-ink-900"
+								>
+									<X className="size-3" aria-hidden="true" />
+								</button>
 							</span>
 						) : null}
 					</div>
@@ -311,15 +337,26 @@ export function CollabWorkspace() {
 						proposals={proposals}
 						selectedProposalId={selectedProposalId}
 						onSelectProposal={setSelectedProposalId}
+						onClearStageSignal={() => {
+							if (chat.activeId) {
+								setStreamStageSignal(chat.activeId, null);
+							}
+						}}
 						anyStreaming={chat.anyStreaming}
 						streamSteps={chat.streamSteps}
 						streamProposal={chat.streamProposal}
 						streamStageSignal={chat.streamStageSignal}
+						streamVerification={chat.streamVerification}
 						streamError={chat.error}
 						orgToolsEnabled={orgToolsEnabled}
 						activeLimit={activeLimit}
 						onQuickPrompt={
 							isAiUnavailable || chat.anyStreaming ? undefined : handleSend
+						}
+						onRetryLastError={
+							lastSentPrompt && !chat.anyStreaming && !isAiUnavailable
+								? () => handleSend(lastSentPrompt)
+								: undefined
 						}
 					/>
 				</div>

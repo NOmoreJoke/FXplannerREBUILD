@@ -1,17 +1,28 @@
 /**
  * redirect 参数白名单校验
  *
- * 仅接受站内绝对路径：以单个 `/` 开头且第二个字符不是 `/`。
- * 拒绝外站与协议跳转（`//evil.com`、`https://evil.com` 等，防开放重定向），
- * 不合法时返回 undefined，由调用方兜底到默认路径。
+ * 仅接受站内相对路径：以单个 `/` 开头且不含反斜杠、控制字符（含 TAB/CR/LF），
+ * 并经 WHATWG URL 解析二次核对 origin 未脱离虚拟站内基址（防 `/\evil.com`、
+ * `/\t/evil.com` 等开放重定向绕过）。不合法时返回 undefined。
  */
+const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001f\u007f\\]/;
+
 export function safeRedirectPath(
 	value: string | null | undefined,
 ): string | undefined {
 	if (!value) return undefined;
-	if (!value.startsWith("/")) return undefined;
-	if (value.startsWith("//")) return undefined;
-	return value;
+	if (CONTROL_OR_BACKSLASH_RE.test(value)) return undefined;
+	if (!value.startsWith("/") || value.startsWith("//")) return undefined;
+	try {
+		const parsed = new URL(value, "https://app.local");
+		if (parsed.origin !== "https://app.local") return undefined;
+		if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("//")) {
+			return undefined;
+		}
+		return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+	} catch {
+		return undefined;
+	}
 }
 
 export type CollabPageContextType = "home" | "account" | "plan" | "report";
@@ -69,7 +80,7 @@ export function parseCollabSearchParams(searchParams: {
 	const explicitIntent =
 		rawIntent && VALID_INTENTS.has(rawIntent) ? rawIntent : null;
 
-	const rawReturn = searchParams.get("return")?.trim();
+	const rawReturn = searchParams.get("return");
 	const safeReturn = safeRedirectPath(rawReturn);
 	const returnTo =
 		safeReturn &&

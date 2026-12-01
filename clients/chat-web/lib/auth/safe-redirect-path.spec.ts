@@ -12,9 +12,12 @@ describe("safeRedirectPath（redirect 白名单）", () => {
 		expect(safeRedirectPath("/plans?tab=done")).toBe("/plans?tab=done");
 	});
 
-	it("拒绝协议相对路径（开放重定向）", () => {
+	it("拒绝协议相对路径、反斜杠与控制字符（开放重定向绕过）", () => {
 		expect(safeRedirectPath("//evil.com")).toBeUndefined();
 		expect(safeRedirectPath("///evil.com")).toBeUndefined();
+		expect(safeRedirectPath("/\\evil.com")).toBeUndefined();
+		expect(safeRedirectPath("/\t/evil.com")).toBeUndefined();
+		expect(safeRedirectPath("/\n/evil.com")).toBeUndefined();
 	});
 
 	it("拒绝绝对外链与协议地址", () => {

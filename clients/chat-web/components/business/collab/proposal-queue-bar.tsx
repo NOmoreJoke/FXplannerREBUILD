@@ -3,6 +3,7 @@
 import {
 	parsePlanAdjustPayload,
 	parsePlanCreatePayload,
+	parsePlanPreviewSnapshot,
 	type ProposalView,
 } from "@/lib/api/proposals";
 import { cn } from "@/lib/utils";
@@ -14,6 +15,10 @@ interface ProposalQueueBarProps {
 }
 
 function formatQueueTitle(proposal: ProposalView): string {
+	const snapshot = parsePlanPreviewSnapshot(
+		proposal.kind,
+		proposal.previewSnapshot,
+	);
 	if (proposal.kind === "PLAN_CREATE") {
 		const input = parsePlanCreatePayload(proposal.inputPayload);
 		return input.name
@@ -21,7 +26,13 @@ function formatQueueTitle(proposal: ProposalView): string {
 			: `新建 ${input.targetCurrency} 计划`;
 	}
 	const input = parsePlanAdjustPayload(proposal.inputPayload);
-	return `调整计划${input.newTargetAmount ? ` · ${input.newTargetAmount}` : ""}`;
+	const currency =
+		snapshot?.kind === "PLAN_ADJUST" ? `${snapshot.targetCurrency} ` : "";
+	const planLabel =
+		snapshot?.kind === "PLAN_ADJUST" && snapshot.planName
+			? snapshot.planName
+			: `调整 ${currency}计划`;
+	return `${planLabel}${input.newTargetAmount ? ` · ${input.newTargetAmount}` : ""}`;
 }
 
 /**
@@ -68,7 +79,7 @@ export function ProposalQueueBar({
 							className={cn(
 								"size-1.5 rounded-full",
 								isStale
-									? "bg-amber-500"
+									? "bg-caution-rule"
 									: selected
 										? "bg-white"
 										: "bg-brand",
@@ -76,6 +87,18 @@ export function ProposalQueueBar({
 						/>
 						<span className="max-w-36 truncate">
 							#{index + 1} {formatQueueTitle(proposal)}
+						</span>
+						<span
+							className={cn(
+								"rounded px-1 py-0.2 text-[10px]",
+								isStale
+									? "bg-caution text-caution"
+									: selected
+										? "bg-white/15 text-white"
+										: "bg-neutral-note text-ink-500",
+							)}
+						>
+							{isStale ? "需核对" : "待确认"}
 						</span>
 					</button>
 				);

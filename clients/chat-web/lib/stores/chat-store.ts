@@ -117,7 +117,11 @@ export const useChatStore = create<ChatStore>()(
 			selectedModel: null,
 
 			setActiveConversation: (id) =>
-				set({ activeConversationId: id, newChatError: null }),
+				set({
+					activeConversationId: id,
+					newChatError: null,
+					selectedProposalId: null,
+				}),
 
 			beginStream: (id) =>
 				set((state) => {

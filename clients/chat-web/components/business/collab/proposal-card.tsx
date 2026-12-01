@@ -45,8 +45,13 @@ const PACE_OPTIONS: ReadonlyArray<{
 
 export interface ProposalCardProps {
 	proposal: ProposalView;
+	persistedStaleDetail?: ProposalStaleData | null;
+	remainingActiveCount?: number;
+	onStaleDetected?: (proposalId: string, detail: ProposalStaleData) => void;
+	onClearStale?: (proposalId: string) => void;
 	onLimitExceeded?: (limit: number, activeCount: number) => void;
 	onSelectProposal?: (proposalId: string) => void;
+	onGoNextActive?: () => void;
 }
 
 function formatDateInput(iso: string | null | undefined): string {
@@ -54,19 +59,44 @@ function formatDateInput(iso: string | null | undefined): string {
 	return iso.slice(0, 10);
 }
 
+function parsePositiveAmount(raw: string): number | null {
+	const trimmed = raw.trim();
+	if (!/^\d+(\.\d+)?$/.test(trimmed)) return null;
+	const num = Number(trimmed);
+	return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function parseNonNegativeAmount(raw: string): number | null {
+	const trimmed = raw.trim();
+	if (trimmed === "") return 0;
+	if (!/^\d+(\.\d+)?$/.test(trimmed)) return null;
+	const num = Number(trimmed);
+	return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function parsePrepLeadDays(raw: string): number | null {
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) return null;
+	const num = Number.parseInt(trimmed, 10);
+	return Number.isInteger(num) && num >= 1 && num <= 30 ? num : null;
+}
+
 /**
  * 存折风知禾预演单卡片（design-harness/components/patterns/proposal-surface.md）。
  *
- * 状态语义：
  * - PENDING / STALE：虚线边线 `border-proposal` + 暖纸底 `bg-surface-paper` + 唯一绿钮 `bg-commit`；
- * - STALE / 409 PROPOSAL_STALE：展示前后变更对照表，必须勾选「我已核对最新数字」解锁确认；
- * - CONFIRMED：原位转为左绿实线回执 `border-l-fact bg-surface-fact`，展示正式计划入口；
- * - EXPIRED / INVALIDATED / DISMISSED / LEGACY：清晰写明账本零变化，给出重新试算或新对话出口。
+ * - 409 PROPOSAL_STALE：由父级按 proposalId 持有 diff 状态，status 重拉切换不丢对照表；
+ * - CONFIRMED / DISMISSED / SUPERSEDED / EXPIRED / INVALIDATED / LEGACY 全态覆盖。
  */
 export function ProposalCard({
 	proposal,
+	persistedStaleDetail = null,
+	remainingActiveCount = 0,
+	onStaleDetected,
+	onClearStale,
 	onLimitExceeded,
 	onSelectProposal,
+	onGoNextActive,
 }: ProposalCardProps) {
 	const { can, isTeamWorkspace, organizationName } =
 		useOrganizationCapabilities();
@@ -90,28 +120,21 @@ export function ProposalCard({
 		[proposal.kind, proposal.inputPayload],
 	);
 
-	// 表单受控草稿状态（切换 proposal 时通过父级 key 重挂载归零，零 useEffect）
-	const [planName, setPlanName] = useState(() => initialCreate?.name ?? "");
-	const [targetAmount, setTargetAmount] = useState(() =>
+	const initialTargetValue =
 		proposal.kind === "PLAN_CREATE"
 			? (initialCreate?.targetAmount ?? "")
 			: (initialAdjust?.newTargetAmount ??
 				(parsedSnapshot?.kind === "PLAN_ADJUST"
 					? (parsedSnapshot.before?.targetAmount ?? "")
-					: "")),
-	);
-	const [allocatedAmount, setAllocatedAmount] = useState(() =>
+					: ""));
+	const initialAllocValue =
 		proposal.kind === "PLAN_CREATE"
 			? (initialCreate?.allocatedAmount ?? "0")
 			: (initialAdjust?.newAllocAmount ??
 				(parsedSnapshot?.kind === "PLAN_ADJUST"
 					? (parsedSnapshot.before?.allocAmount ?? "0")
-					: "0")),
-	);
-	const [expectUseDate, setExpectUseDate] = useState(() =>
-		formatDateInput(initialCreate?.expectUseDate),
-	);
-	const [prepLeadDays, setPrepLeadDays] = useState(() => {
+					: "0"));
+	const initialLeadValue = (() => {
 		if (proposal.kind === "PLAN_CREATE") {
 			return String(initialCreate?.prepLeadDays ?? 3);
 		}
@@ -122,25 +145,34 @@ export function ProposalCard({
 			return String(parsedSnapshot.before.prepLeadDays);
 		}
 		return "3";
-	});
-	const [pacePreference, setPacePreference] = useState<PlanPacePreference>(
-		() => {
-			if (proposal.kind === "PLAN_CREATE") {
-				return initialCreate?.pacePreference ?? "balanced";
-			}
-			if (initialAdjust?.pacePreference) {
-				return initialAdjust.pacePreference;
-			}
-			if (parsedSnapshot?.kind === "PLAN_ADJUST" && parsedSnapshot.before) {
-				return parsedSnapshot.before.pacePreference;
-			}
-			return "balanced";
-		},
+	})();
+	const initialPaceValue: PlanPacePreference = (() => {
+		if (proposal.kind === "PLAN_CREATE") {
+			return initialCreate?.pacePreference ?? "balanced";
+		}
+		if (initialAdjust?.pacePreference) {
+			return initialAdjust.pacePreference;
+		}
+		if (parsedSnapshot?.kind === "PLAN_ADJUST" && parsedSnapshot.before) {
+			return parsedSnapshot.before.pacePreference;
+		}
+		return "balanced";
+	})();
+
+	const [planName, setPlanName] = useState(() => initialCreate?.name ?? "");
+	const [targetAmount, setTargetAmount] = useState(initialTargetValue);
+	const [allocatedAmount, setAllocatedAmount] = useState(initialAllocValue);
+	const [expectUseDate, setExpectUseDate] = useState(() =>
+		formatDateInput(initialCreate?.expectUseDate),
 	);
+	const [prepLeadDays, setPrepLeadDays] = useState(initialLeadValue);
+	const [pacePreference, setPacePreference] =
+		useState<PlanPacePreference>(initialPaceValue);
 
 	const [acknowledgedStale, setAcknowledgedStale] = useState(false);
 	const [acknowledgedReopen, setAcknowledgedReopen] = useState(false);
-	const [staleDetail, setStaleDetail] = useState<ProposalStaleData | null>(null);
+	const [confirmLockedAfterSuccess, setConfirmLockedAfterSuccess] =
+		useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	const confirmMutation = useConfirmProposal();
@@ -151,86 +183,101 @@ export function ProposalCard({
 		proposal.status === "PENDING" || proposal.status === "STALE";
 	const requiredPermission =
 		proposal.kind === "PLAN_ADJUST" ? "plan.adjust" : "plan.create";
-	const hasWritePermission = can(requiredPermission);
-	const isReopenAdjust =
+	const hasWritePermission = can("agent.draft") && can(requiredPermission);
+
+	const validationError = useMemo<string | null>(() => {
+		if (!isActive || !hasWritePermission) return null;
+		if (parsePositiveAmount(targetAmount) === null) {
+			return "目标金额须为大于 0 的数字";
+		}
+		if (parseNonNegativeAmount(allocatedAmount) === null) {
+			return "已分配外币须为大于等于 0 的数字";
+		}
+		if (parsePrepLeadDays(prepLeadDays) === null) {
+			return "提前缓冲天数须为 1–30 之间的整数";
+		}
+		if (
+			proposal.kind === "PLAN_CREATE" &&
+			!/^\d{4}-\d{2}-\d{2}$/.test(expectUseDate.trim())
+		) {
+			return "请选择有效的用途日期";
+		}
+		return null;
+	}, [
+		isActive,
+		hasWritePermission,
+		targetAmount,
+		allocatedAmount,
+		prepLeadDays,
+		proposal.kind,
+		expectUseDate,
+	]);
+
+	// PLAN_ADJUST 仅发送实际发生改动的字段（避免无修改字段在审计轨迹产生幻影变更）；
+	// 初始快照已处于 reopen 时同样排除分配/缓冲/节奏字段。
+	const initialReopen =
 		parsedSnapshot?.kind === "PLAN_ADJUST" && parsedSnapshot.reopen;
 
 	const baselinePayload = useMemo<Record<string, unknown>>(() => {
 		if (proposal.kind === "PLAN_CREATE") {
 			return {
 				name: initialCreate?.name ?? "",
-				targetAmount: initialCreate?.targetAmount ?? "",
-				allocatedAmount: initialCreate?.allocatedAmount ?? "0",
+				targetAmount: initialTargetValue,
+				allocatedAmount: initialAllocValue,
 				expectUseDate: formatDateInput(initialCreate?.expectUseDate),
-				prepLeadDays: Number(initialCreate?.prepLeadDays ?? 3),
-				pacePreference: initialCreate?.pacePreference ?? "balanced",
+				prepLeadDays: Number(initialLeadValue),
+				pacePreference: initialPaceValue,
 			};
 		}
-		const baseTarget =
-			initialAdjust?.newTargetAmount ??
-			(parsedSnapshot?.kind === "PLAN_ADJUST"
-				? (parsedSnapshot.before?.targetAmount ?? "")
-				: "");
-		const baseAlloc =
-			initialAdjust?.newAllocAmount ??
-			(parsedSnapshot?.kind === "PLAN_ADJUST"
-				? (parsedSnapshot.before?.allocAmount ?? "0")
-				: "0");
-		const baseLead =
-			initialAdjust?.prepLeadDays ??
-			(parsedSnapshot?.kind === "PLAN_ADJUST"
-				? (parsedSnapshot.before?.prepLeadDays ?? 3)
-				: 3);
-		const basePace =
-			initialAdjust?.pacePreference ??
-			(parsedSnapshot?.kind === "PLAN_ADJUST"
-				? (parsedSnapshot.before?.pacePreference ?? "balanced")
-				: "balanced");
-		return {
-			newTargetAmount: baseTarget,
-			...(isReopenAdjust
-				? {}
-				: {
-						newAllocAmount: baseAlloc,
-						prepLeadDays: baseLead,
-						pacePreference: basePace,
-					}),
-		};
+		return {};
 	}, [
 		proposal.kind,
 		initialCreate,
-		initialAdjust,
-		parsedSnapshot,
-		isReopenAdjust,
+		initialTargetValue,
+		initialAllocValue,
+		initialLeadValue,
+		initialPaceValue,
 	]);
 
 	const draftPayload = useMemo<Record<string, unknown> | null>(() => {
-		if (!isActive || !hasWritePermission) return null;
-		const parsedLead = Number.parseInt(prepLeadDays, 10);
-		const safeLead = Number.isInteger(parsedLead) ? parsedLead : 3;
+		if (!isActive || !hasWritePermission || validationError !== null) {
+			return null;
+		}
+		const validLead = parsePrepLeadDays(prepLeadDays);
+		if (validLead === null) return null;
+
 		if (proposal.kind === "PLAN_CREATE") {
 			return {
 				name: planName.trim(),
 				targetAmount: targetAmount.trim(),
 				allocatedAmount: allocatedAmount.trim() || "0",
 				expectUseDate: expectUseDate.trim(),
-				prepLeadDays: safeLead,
+				prepLeadDays: validLead,
 				pacePreference,
 			};
 		}
-		return {
-			newTargetAmount: targetAmount.trim(),
-			...(isReopenAdjust
-				? {}
-				: {
-						newAllocAmount: allocatedAmount.trim() || "0",
-						prepLeadDays: safeLead,
-						pacePreference,
-					}),
-		};
+
+		// PLAN_ADJUST：只纳入用户真实改动过的字段；初始已重开态不附带分配/缓冲/节奏
+		const patch: Record<string, unknown> = {};
+		if (targetAmount.trim() !== initialTargetValue.trim()) {
+			patch.newTargetAmount = targetAmount.trim();
+		}
+		if (!initialReopen) {
+			if (allocatedAmount.trim() !== initialAllocValue.trim()) {
+				patch.newAllocAmount = allocatedAmount.trim() || "0";
+			}
+			if (String(validLead) !== initialLeadValue) {
+				patch.prepLeadDays = validLead;
+			}
+			if (pacePreference !== initialPaceValue) {
+				patch.pacePreference = pacePreference;
+			}
+		}
+		return patch;
 	}, [
 		isActive,
 		hasWritePermission,
+		validationError,
 		proposal.kind,
 		planName,
 		targetAmount,
@@ -238,7 +285,11 @@ export function ProposalCard({
 		expectUseDate,
 		prepLeadDays,
 		pacePreference,
-		isReopenAdjust,
+		initialTargetValue,
+		initialAllocValue,
+		initialLeadValue,
+		initialPaceValue,
+		initialReopen,
 	]);
 
 	const hasEdits = useMemo(
@@ -248,71 +299,115 @@ export function ProposalCard({
 		[draftPayload, baselinePayload],
 	);
 
-	const { previewResult, isPreviewing, previewError } =
-		useDebouncedProposalPreview({
-			proposalId: proposal.id,
-			enabled: isActive && hasWritePermission,
-			baselinePayload,
-			draftPayload,
-		});
+	const {
+		previewResult,
+		previewDraftKey,
+		currentDraftKey,
+		isPreviewing,
+		previewError,
+		resetPreview,
+	} = useDebouncedProposalPreview({
+		proposalId: proposal.id,
+		enabled: isActive && hasWritePermission,
+		baselinePayload,
+		draftPayload,
+	});
 
-	// 将微调预览结果（或 409 STALE 返回的 refreshedPreview）合入统一展示视图
+	const hasFreshEditPreview =
+		hasEdits &&
+		previewResult !== null &&
+		previewDraftKey !== null &&
+		previewDraftKey === currentDraftKey &&
+		!isPreviewing &&
+		previewError === null;
+
+	// 仅在编辑试算与当前草稿键严格一致时采用微调预览；避免“按钮显示 D1 金额却写入 D2”
 	const activeSnapshot = useMemo(() => {
-		if (staleDetail?.refreshedPreview) {
+		if (hasEdits) {
+			if (hasFreshEditPreview && previewResult?.previewSnapshot) {
+				const edited = parsePlanPreviewSnapshot(
+					proposal.kind,
+					previewResult.previewSnapshot,
+				);
+				if (edited) return edited;
+			}
+			if (persistedStaleDetail?.refreshedPreview) {
+				const refreshed = parsePlanPreviewSnapshot(
+					proposal.kind,
+					persistedStaleDetail.refreshedPreview,
+				);
+				if (refreshed) return refreshed;
+			}
+			return parsedSnapshot;
+		}
+		if (persistedStaleDetail?.refreshedPreview) {
 			const refreshed = parsePlanPreviewSnapshot(
 				proposal.kind,
-				staleDetail.refreshedPreview,
+				persistedStaleDetail.refreshedPreview,
 			);
 			if (refreshed) return refreshed;
 		}
-		if (previewResult?.previewSnapshot) {
-			const edited = parsePlanPreviewSnapshot(
-				proposal.kind,
-				previewResult.previewSnapshot,
-			);
-			if (edited) return edited;
-		}
 		return parsedSnapshot;
 	}, [
-		staleDetail,
+		hasEdits,
+		hasFreshEditPreview,
 		previewResult,
+		persistedStaleDetail,
 		parsedSnapshot,
 		proposal.kind,
 	]);
 
+	const isReopenAdjust =
+		activeSnapshot?.kind === "PLAN_ADJUST" && activeSnapshot.reopen;
+
 	const effectiveDiffs: ProposalPreviewDiffItem[] = useMemo(() => {
-		if (staleDetail?.diff && staleDetail.diff.length > 0) {
-			return staleDetail.diff;
-		}
-		if (previewResult?.previewDiff && previewResult.previewDiff.length > 0) {
+		if (hasFreshEditPreview && previewResult?.previewDiff?.length) {
 			return previewResult.previewDiff;
 		}
+		if (persistedStaleDetail?.diff?.length) {
+			return persistedStaleDetail.diff;
+		}
 		return [];
-	}, [staleDetail, previewResult]);
+	}, [hasFreshEditPreview, previewResult, persistedStaleDetail]);
 
-	const needsStaleAck = proposal.status === "STALE" || staleDetail !== null;
+	const needsStaleAck =
+		proposal.status === "STALE" || persistedStaleDetail !== null;
+	const editReadyForCommit = !hasEdits || hasFreshEditPreview;
+
 	const canSubmitConfirm =
 		isActive &&
 		hasWritePermission &&
+		validationError === null &&
+		editReadyForCommit &&
 		!isPreviewing &&
+		previewError === null &&
 		!confirmMutation.isPending &&
+		!confirmLockedAfterSuccess &&
 		(!needsStaleAck || acknowledgedStale) &&
 		(!isReopenAdjust || acknowledgedReopen);
 
 	const handleConfirm = async () => {
+		if (!canSubmitConfirm) return;
 		setActionError(null);
 		try {
+			const commitPayload =
+				hasEdits && draftPayload
+					? proposal.kind === "PLAN_ADJUST" && isReopenAdjust
+						? { newTargetAmount: draftPayload.newTargetAmount }
+						: draftPayload
+					: undefined;
 			await confirmMutation.mutateAsync({
 				proposalId: proposal.id,
-				...(hasEdits && draftPayload ? { inputPayload: draftPayload } : {}),
+				...(commitPayload !== undefined ? { inputPayload: commitPayload } : {}),
 				...(needsStaleAck ? { acknowledgedStale } : {}),
 				...(isReopenAdjust ? { acknowledgedReopen } : {}),
 			});
-			setStaleDetail(null);
+			setConfirmLockedAfterSuccess(true);
+			onClearStale?.(proposal.id);
 		} catch (error: unknown) {
 			const stale = extractProposalStaleData(error);
 			if (stale) {
-				setStaleDetail(stale);
+				onStaleDetected?.(proposal.id, stale);
 				setAcknowledgedStale(false);
 				setActionError(
 					error instanceof ApiError && error.message
@@ -333,7 +428,8 @@ export function ProposalCard({
 		setActionError(null);
 		try {
 			const result = await recomputeMutation.mutateAsync(proposal.id);
-			setStaleDetail(null);
+			onClearStale?.(proposal.id);
+			resetPreview();
 			setAcknowledgedStale(false);
 			if (result.proposal.id !== proposal.id) {
 				onSelectProposal?.(result.proposal.id);
@@ -356,6 +452,7 @@ export function ProposalCard({
 		setActionError(null);
 		try {
 			await dismissMutation.mutateAsync(proposal.id);
+			onClearStale?.(proposal.id);
 		} catch (error: unknown) {
 			setActionError(
 				error instanceof ApiError && error.message
@@ -371,7 +468,8 @@ export function ProposalCard({
 			activeSnapshot?.kind === "PLAN_CREATE"
 				? activeSnapshot.name || `${activeSnapshot.targetCurrency} 换汇计划`
 				: activeSnapshot?.kind === "PLAN_ADJUST"
-					? activeSnapshot.planName || `${activeSnapshot.targetCurrency} 换汇计划`
+					? activeSnapshot.planName ||
+						`${activeSnapshot.targetCurrency} 换汇计划`
 					: "换汇计划";
 		const committedAmount =
 			activeSnapshot?.kind === "PLAN_CREATE"
@@ -422,32 +520,55 @@ export function ProposalCard({
 					>
 						查看全部计划
 					</Link>
+					{remainingActiveCount > 0 && onGoNextActive ? (
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							data-testid="proposal-next-active-button"
+							onClick={onGoNextActive}
+							className="border-fact bg-surface-paper text-xs text-ink-800"
+						>
+							处理下一条预演单（剩余 {remainingActiveCount} 条）
+						</Button>
+					) : null}
 				</div>
 			</div>
 		);
 	}
 
-	// 过期 / 历史旧版 / 自动作废 / 已收起：清晰展示“账本没有任何变化”
+	// 终态 / 非活跃预演单：EXPIRED / LEGACY / INVALIDATED / SUPERSEDED / DISMISSED
 	if (!isActive) {
 		const isRecomputable =
 			proposal.status === "EXPIRED" || proposal.status === "LEGACY";
-		const statusTitle =
-			proposal.status === "EXPIRED"
-				? "预演单已过期"
-				: proposal.status === "LEGACY"
-					? "历史只读试算"
-					: proposal.status === "INVALIDATED"
-						? "已自动作废"
-						: "已收起不记";
-		const statusDesc =
-			proposal.status === "EXPIRED"
-				? "预演单已超出 24 小时有效期，但你的账本没有任何变化，可按最新数据重新试算。"
-				: proposal.status === "LEGACY"
-					? "该记录来自系统升级前，未绑定正式入账状态；请基于当前最新余额重新试算，避免重复建账。"
-					: proposal.status === "INVALIDATED"
-						? proposal.invalidReason ||
-							"目标计划状态已变更，本预演单已自动收起；你的账本没有任何额外变动。"
-						: "你已收起该预演单，正式账本没有任何改动。";
+		const statusMeta: Record<string, { title: string; desc: string }> = {
+			EXPIRED: {
+				title: "预演单已过期",
+				desc: "预演单已超出 24 小时有效期，但你的账本没有任何变化，可按最新数据重新试算。",
+			},
+			LEGACY: {
+				title: "历史只读试算",
+				desc: "该记录来自系统升级前，未绑定正式入账状态；请基于当前最新余额重新试算，避免重复建账。",
+			},
+			INVALIDATED: {
+				title: "已自动作废",
+				desc:
+					proposal.invalidReason ||
+					"目标计划状态已变更，本预演单已自动作废；你的账本没有任何额外变动。",
+			},
+			SUPERSEDED: {
+				title: "已被新版试算替代",
+				desc: "你已生成更新版本的同类预演单，本旧版草稿已自动停用；你的账本没有任何变化。",
+			},
+			DISMISSED: {
+				title: "已收起不记",
+				desc: "你已收起该预演单，正式账本没有任何改动。",
+			},
+		};
+		const meta = statusMeta[proposal.status] ?? {
+			title: "预演单已完结",
+			desc: "正式账本没有任何改动。",
+		};
 
 		return (
 			<div
@@ -457,14 +578,14 @@ export function ProposalCard({
 				<div className="flex items-center justify-between gap-2">
 					<span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-700">
 						<Clock className="size-3.5" aria-hidden="true" />
-						{statusTitle}
+						{meta.title}
 					</span>
 					<span className="rounded-full border border-fact bg-surface-fact px-2 py-0.5 text-[11px] text-ink-500">
 						账本无变化
 					</span>
 				</div>
 				<p className="mt-2.5 text-sm leading-relaxed text-ink-700">
-					{statusDesc}
+					{meta.desc}
 				</p>
 				{actionError ? (
 					<p
@@ -474,8 +595,8 @@ export function ProposalCard({
 						{actionError}
 					</p>
 				) : null}
-				{isRecomputable && hasWritePermission ? (
-					<div className="mt-4">
+				<div className="mt-4 flex flex-wrap items-center gap-2">
+					{isRecomputable && hasWritePermission ? (
 						<Button
 							type="button"
 							size="sm"
@@ -489,8 +610,20 @@ export function ProposalCard({
 								? "正在重新试算…"
 								: "按最新余额重新试算"}
 						</Button>
-					</div>
-				) : null}
+					) : null}
+					{remainingActiveCount > 0 && onGoNextActive ? (
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							data-testid="proposal-next-active-button"
+							onClick={onGoNextActive}
+							className="border-fact bg-surface-fact text-xs text-ink-800"
+						>
+							查看待核对预演单（{remainingActiveCount}）
+						</Button>
+					) : null}
+				</div>
 			</div>
 		);
 	}
@@ -499,15 +632,18 @@ export function ProposalCard({
 		activeSnapshot?.kind === "PLAN_CREATE"
 			? activeSnapshot.name || `${activeSnapshot.targetCurrency} 换汇计划`
 			: activeSnapshot?.kind === "PLAN_ADJUST"
-				? activeSnapshot.planName || `${activeSnapshot.targetCurrency} 计划调整`
+				? activeSnapshot.planName ||
+					`${activeSnapshot.targetCurrency} 计划调整`
 				: "换汇预演单";
 
 	const ctaAmountText =
-		activeSnapshot?.kind === "PLAN_CREATE"
-			? `${activeSnapshot.targetAmount} ${activeSnapshot.targetCurrency}`
-			: activeSnapshot?.kind === "PLAN_ADJUST" && activeSnapshot.after
-				? `${activeSnapshot.after.targetAmount} ${activeSnapshot.targetCurrency}`
-				: "";
+		hasEdits && !hasFreshEditPreview
+			? ""
+			: activeSnapshot?.kind === "PLAN_CREATE"
+				? `${activeSnapshot.targetAmount} ${activeSnapshot.targetCurrency}`
+				: activeSnapshot?.kind === "PLAN_ADJUST" && activeSnapshot.after
+					? `${activeSnapshot.after.targetAmount} ${activeSnapshot.targetCurrency}`
+					: "";
 
 	const createInstallments =
 		activeSnapshot?.kind === "PLAN_CREATE" ? activeSnapshot.installments : [];
@@ -524,7 +660,6 @@ export function ProposalCard({
 			data-testid="proposal-card-active"
 			className="overflow-hidden rounded-2xl border-proposal bg-surface-paper shadow-xs"
 		>
-			{/* 斜纹手账条：明确区分“未写入账本” */}
 			<div className="border-b border-fact bg-proposal-hatch px-5 py-2.5">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-700">
@@ -573,7 +708,7 @@ export function ProposalCard({
 						<div className="flex items-center gap-1.5 font-semibold">
 							<AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
 							<span>
-								{needsStaleAck
+								{needsStaleAck && !hasFreshEditPreview
 									? "期间账本发生变化，试算结果已刷新如下："
 									: "参数调整后试算对比："}
 							</span>
@@ -661,7 +796,7 @@ export function ProposalCard({
 					</dl>
 				) : null}
 
-				{/* 批次明晰 */}
+				{/* 批次明细 */}
 				{(createInstallments.length > 0 || adjustSchedule.length > 0) && (
 					<div className="rounded-xl border border-fact bg-surface-fact p-3 text-xs">
 						<div className="font-medium text-ink-900">
@@ -692,7 +827,7 @@ export function ProposalCard({
 					</div>
 				)}
 
-				{/* 原位微调参数区（仅调用后端 /preview，不耗 LLM） */}
+				{/* 原位微调参数区 */}
 				{hasWritePermission ? (
 					<div className="space-y-3 rounded-xl border border-fact bg-surface-fact p-3.5">
 						<div className="flex items-center justify-between">
@@ -792,6 +927,16 @@ export function ProposalCard({
 							</div>
 						</div>
 
+						{validationError ? (
+							<p
+								role="alert"
+								data-testid="proposal-validation-error"
+								className="rounded-lg border border-danger bg-danger px-2.5 py-1.5 text-[11px] text-danger"
+							>
+								{validationError}
+							</p>
+						) : null}
+
 						{previewError ? (
 							<p
 								role="alert"
@@ -866,12 +1011,24 @@ export function ProposalCard({
 								onClick={() => void handleConfirm()}
 								className="bg-commit text-xs font-medium text-white hover:bg-commit-hover disabled:opacity-50"
 							>
-								{confirmMutation.isPending
+								{confirmMutation.isPending || confirmLockedAfterSuccess
 									? "正在写入账本…"
 									: needsStaleAck
 										? "仍按最新数字记入账本"
 										: `确认记入账本${ctaAmountText ? ` · ${ctaAmountText}` : ""}`}
 							</Button>
+							{proposal.status === "STALE" ? (
+								<Button
+									type="button"
+									variant="outline"
+									data-testid="proposal-recompute-button"
+									disabled={recomputeMutation.isPending}
+									onClick={() => void handleRecompute()}
+									className="border-fact bg-surface-fact text-xs text-ink-800"
+								>
+									重新试算
+								</Button>
+							) : null}
 							<Button
 								type="button"
 								variant="outline"

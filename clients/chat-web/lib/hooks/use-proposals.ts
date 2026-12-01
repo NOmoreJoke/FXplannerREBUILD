@@ -60,28 +60,6 @@ export function useProposalList(filters?: {
 	});
 }
 
-export function useProposalDetail(proposalId: string | null) {
-	const orgId = useActiveOrgId();
-	const gate = useLedgerQueryGate();
-	const { can } = useOrganizationCapabilities();
-	const canUseAgent = can("agent.use");
-
-	return useQuery({
-		queryKey: withOrgScope(
-			orgId,
-			queryKeys.proposals.detail(proposalId ?? "none"),
-		),
-		queryFn: () => proposalsApi.getById(proposalId as string),
-		enabled:
-			orgId !== null &&
-			gate === "ready" &&
-			canUseAgent &&
-			typeof proposalId === "string" &&
-			proposalId.length > 0,
-		retry: false,
-	});
-}
-
 export function useConfirmProposal() {
 	const queryClient = useQueryClient();
 

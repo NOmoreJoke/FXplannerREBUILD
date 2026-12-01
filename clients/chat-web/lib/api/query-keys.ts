@@ -129,12 +129,17 @@ export const queryKeys = {
 	proposals: {
 		all: ["proposals"] as const,
 		summary: () => ["proposals", "summary"] as const,
-		list: (filters?: { status?: string; conversationId?: string }) =>
+		list: (filters?: {
+			status?: string;
+			conversationId?: string;
+			limit?: number;
+		}) =>
 			[
 				"proposals",
 				"list",
 				filters?.status ?? "all",
 				filters?.conversationId ?? "all",
+				filters?.limit ?? "default",
 			] as const,
 		detail: (id: string) => ["proposals", "detail", id] as const,
 	},
