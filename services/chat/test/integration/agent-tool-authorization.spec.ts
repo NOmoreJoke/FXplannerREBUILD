@@ -789,4 +789,174 @@ describe("Agent 工具实时鉴权 / 组织隔离 / 防注入 / 审计串联集�
 		expect(linkedAudits[1]!.targetId).toBe(createdPlanId);
 		expect(linkedAudits[1]!.detail).toMatchObject({ source: "agent_draft" });
 	});
+
+	it("Stage 1 W42: propose_plan_create / propose_plan_adjust SSE 帧、resolved_slots 冻结、messageId 绑定与确认入账闭环", async () => {
+		const operator = orgA.members[operatorIndex]!;
+		const plansBefore = await prisma.plan.count({
+			where: { organizationId: orgA.orgId },
+		});
+
+		scriptHolder.steps = [
+			{
+				message: new AIMessage({
+					content: "",
+					tool_calls: [
+						{
+							id: "s1-prop-create",
+							name: "propose_plan_create",
+							args: {
+								targetCurrency: "JPY",
+								targetAmount: "150000",
+								expectUseDate: futureDate(45),
+								name: "W42东京差旅预演单",
+								allocatedAmount: "0",
+							},
+						},
+					],
+				}),
+			},
+			{
+				message: new AIMessage(
+					"已起草待确认预演单，目标金额 150000 JPY，请在右侧存折确认后记账。",
+				),
+			},
+		];
+
+		const createSse = await request(app.getHttpServer())
+			.post("/api/ai/conversations")
+			.set(orgHeaders(operator, orgA.orgId))
+			.send({
+				content: "帮我建一个 150000 JPY 差旅换汇计划",
+				explicitIntent: "plan_create",
+			})
+			.expect(200);
+
+		const frames = parseSse(createSse.text);
+		expect(frames.some((f) => f.event === "step")).toBe(true);
+		expect(frames.some((f) => f.event === "verification")).toBe(true);
+		const propFrame = frames.find((f) => f.event === "proposal");
+		expect(propFrame).toBeDefined();
+		const proposalData = propFrame!.data as { id: string; status: string; kind: string };
+		expect(proposalData.status).toBe("PENDING");
+		expect(proposalData.kind).toBe("PLAN_CREATE");
+
+		const doneFrame = frames.at(-1)!;
+		expect(doneFrame.event).toBe("done");
+		const doneMsg = doneFrame.data.assistantMessage as {
+			id: string;
+			proposalId: string | null;
+			resolvedSlots: Record<string, unknown> | null;
+		};
+		expect(doneMsg.proposalId).toBe(proposalData.id);
+		expect(doneMsg.resolvedSlots).toBeTruthy();
+
+		// 提案生成尚未写 Plan 表；proposal.messageId 已同事务回填
+		expect(
+			await prisma.plan.count({ where: { organizationId: orgA.orgId } }),
+		).toBe(plansBefore);
+		const storedProp = await prisma.agentProposal.findUniqueOrThrow({
+			where: { id: proposalData.id },
+		});
+		expect(storedProp.messageId).toBe(doneMsg.id);
+
+		// 人类确认记入账本
+		const confirmRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${proposalData.id}/confirm`)
+			.set(orgHeaders(operator, orgA.orgId))
+			.send({})
+			.expect(200);
+		const newPlanId = confirmRes.body.data.committedPlan.id as string;
+		expect(
+			await prisma.plan.count({ where: { organizationId: orgA.orgId } }),
+		).toBe(plansBefore + 1);
+
+		// 紧接测试 propose_plan_adjust 对该计划生成 PLAN_ADJUST 预演单
+		scriptHolder.shared = { i: 0, captured: [] };
+		scriptHolder.steps = [
+			{
+				message: new AIMessage({
+					content: "",
+					tool_calls: [
+						{
+							id: "s1-prop-adjust",
+							name: "propose_plan_adjust",
+							args: {
+								planId: newPlanId,
+								newTargetAmount: "200000",
+							},
+						},
+					],
+				}),
+			},
+			{
+				message: new AIMessage("已起草计划调整预演单，确认后生效。"),
+			},
+		];
+
+		const convId = (frames[0]!.data as { conversationId: string }).conversationId;
+		const adjustSse = await request(app.getHttpServer())
+			.post(`/api/ai/conversations/${convId}/messages`)
+			.set(orgHeaders(operator, orgA.orgId))
+			.send({
+				content: "把刚才建好的计划目标改到 200000 JPY",
+				explicitIntent: "plan_adjust",
+				pageContextType: "plan",
+				pageContextId: newPlanId,
+			})
+			.expect(200);
+
+		const adjustFrames = parseSse(adjustSse.text);
+		const adjustPropFrame = adjustFrames.find((f) => f.event === "proposal");
+		expect(adjustPropFrame).toBeDefined();
+		expect((adjustPropFrame!.data as { kind: string }).kind).toBe("PLAN_ADJUST");
+	});
+
+	it("Stage 1 W42: 显式 VIEWER 前置拦截与高危治理硬墙均零提案、零工具调用并写 DENIED 审计", async () => {
+		const viewer = orgA.members[viewerIndex]!;
+		const propCountBefore = await prisma.agentProposal.count({
+			where: { organizationId: orgA.orgId },
+		});
+
+		// A. VIEWER 带 explicitIntent="plan_create" → PreDispatchPermissionGate 直接阻断
+		scriptHolder.steps = [{ message: new AIMessage("不应调用大模型") }];
+		const viewerRes = await request(app.getHttpServer())
+			.post("/api/ai/conversations")
+			.set(orgHeaders(viewer, orgA.orgId))
+			.send({
+				content: "帮我建一个 5000 USD 计划",
+				explicitIntent: "plan_create",
+			})
+			.expect(200);
+		expect(scriptHolder.shared.captured).toHaveLength(0);
+		const viewerFrames = parseSse(viewerRes.text);
+		expect(
+			viewerFrames.some(
+				(f) =>
+					f.event === "stage_signal" &&
+					(f.data as { state?: string }).state === "noperm",
+			),
+		).toBe(true);
+
+		// B. OWNER 请求高危治理（邀请成员/导出/注销）→ 硬墙 0 提案、0 LLM
+		scriptHolder.shared = { i: 0, captured: [] };
+		scriptHolder.steps = [{ message: new AIMessage("不应调用大模型") }];
+		const highRiskRes = await request(app.getHttpServer())
+			.post("/api/ai/conversations")
+			.set(orgHeaders(orgA.owner, orgA.orgId))
+			.send({
+				content: "帮我邀请同事加入团队并导出全部组织数据",
+			})
+			.expect(200);
+		expect(scriptHolder.shared.captured).toHaveLength(0);
+		const hrFrames = parseSse(highRiskRes.text);
+		expect(hrFrames.some((f) => f.event === "proposal")).toBe(false);
+		expect(
+			(hrFrames.at(-1)!.data as { assistantMessage: { content: string } })
+				.assistantMessage.content,
+		).toContain("没有任何变化");
+
+		expect(
+			await prisma.agentProposal.count({ where: { organizationId: orgA.orgId } }),
+		).toBe(propCountBefore);
+	});
 });

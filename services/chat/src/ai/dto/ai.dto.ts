@@ -1,5 +1,6 @@
-import { ApiProperty } from "@nestjs/swagger";
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import {
+	IsIn,
 	IsInt,
 	IsOptional,
 	IsString,
@@ -49,6 +50,38 @@ export class SendMessageDto {
 	// 白名单字符集：防换行/控制符伪造日志行（ai-model-whitelist 技术方案 §4.2）
 	@Matches(/^[a-zA-Z0-9._-]+$/, { message: "modelKey 含非法字符" })
 	modelKey?: string;
+
+	@ApiPropertyOptional({
+		description: "页面来源上下文类型（home | account | plan | report）",
+		enum: ["home", "account", "plan", "report"],
+		type: String,
+	})
+	@IsOptional()
+	@IsIn(["home", "account", "plan", "report"], {
+		message: "pageContextType 仅支持 home、account、plan、report",
+	})
+	pageContextType?: "home" | "account" | "plan" | "report";
+
+	@ApiPropertyOptional({
+		description: "页面来源上下文标识（计划 ID 或币种代码）",
+		maxLength: 64,
+		type: String,
+	})
+	@IsOptional()
+	@IsString({ message: "pageContextId 必须是字符串" })
+	@MaxLength(64, { message: "pageContextId 最长 64 字符" })
+	pageContextId?: string;
+
+	@ApiPropertyOptional({
+		description: "前端入口带入的显式意图（plan_create | plan_adjust | ask）",
+		enum: ["plan_create", "plan_adjust", "ask"],
+		type: String,
+	})
+	@IsOptional()
+	@IsIn(["plan_create", "plan_adjust", "ask"], {
+		message: "explicitIntent 仅支持 plan_create、plan_adjust、ask",
+	})
+	explicitIntent?: "plan_create" | "plan_adjust" | "ask";
 }
 
 export class ListConversationsQueryDto {
@@ -182,6 +215,33 @@ export class AiPlanDraftDto {
 	caps!: AllocatableCapsDto;
 }
 
+export class ResolvedSlotDto {
+	@ApiProperty({ description: "槽位规范键", type: String })
+	key!: string;
+
+	@ApiProperty({ description: "原始精确值或日期 ISO", type: String })
+	value!: string;
+
+	@ApiProperty({ description: "规范展示文案", type: String })
+	display!: string;
+
+	@ApiProperty({ description: "币种或量纲单位", type: String })
+	unit!: string;
+
+	@ApiProperty({ description: "数据来源工具名", type: String })
+	source!: string;
+
+	@ApiProperty({ description: "数据观测时间 ISO", type: String })
+	asOf!: string;
+
+	@ApiPropertyOptional({
+		description: "所属币种账本修订号（公共行情为 null）",
+		type: String,
+		nullable: true,
+	})
+	baseRevision?: string | null;
+}
+
 export class AiMessageDto {
 	@ApiProperty({ description: "消息 ID（cuid）", type: String })
 	id!: string;
@@ -219,6 +279,21 @@ export class AiMessageDto {
 		nullable: true,
 	})
 	planDraft?: AiPlanDraftDto | null;
+
+	@ApiPropertyOptional({
+		description: "永久冻结的确定性事实槽位快照（W42）",
+		type: "object",
+		additionalProperties: true,
+		nullable: true,
+	})
+	resolvedSlots?: Record<string, ResolvedSlotDto> | null;
+
+	@ApiPropertyOptional({
+		description: "同轮生成并关联的 Agent 预演单 ID",
+		type: String,
+		nullable: true,
+	})
+	proposalId?: string | null;
 }
 
 export class AiMessageListDto {

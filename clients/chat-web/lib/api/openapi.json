@@ -10386,6 +10386,30 @@
             "example": "gpt-4.1-mini",
             "maxLength": 64,
             "pattern": "^[a-zA-Z0-9._-]+$"
+          },
+          "pageContextType": {
+            "type": "string",
+            "description": "页面来源上下文类型（home | account | plan | report）",
+            "enum": [
+              "home",
+              "account",
+              "plan",
+              "report"
+            ]
+          },
+          "pageContextId": {
+            "type": "string",
+            "description": "页面来源上下文标识（计划 ID 或币种代码）",
+            "maxLength": 64
+          },
+          "explicitIntent": {
+            "type": "string",
+            "description": "前端入口带入的显式意图（plan_create | plan_adjust | ask）",
+            "enum": [
+              "plan_create",
+              "plan_adjust",
+              "ask"
+            ]
           }
         },
         "required": [
@@ -10559,6 +10583,17 @@
                 "$ref": "#/components/schemas/AiPlanDraftDto"
               }
             ]
+          },
+          "resolvedSlots": {
+            "type": "object",
+            "description": "永久冻结的确定性事实槽位快照（W42）",
+            "additionalProperties": true,
+            "nullable": true
+          },
+          "proposalId": {
+            "type": "string",
+            "description": "同轮生成并关联的 Agent 预演单 ID",
+            "nullable": true
           }
         },
         "required": [
@@ -10655,6 +10690,48 @@
         "required": [
           "items",
           "orgToolsEnabled"
+        ]
+      },
+      "ResolvedSlotDto": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "槽位规范键"
+          },
+          "value": {
+            "type": "string",
+            "description": "原始精确值或日期 ISO"
+          },
+          "display": {
+            "type": "string",
+            "description": "规范展示文案"
+          },
+          "unit": {
+            "type": "string",
+            "description": "币种或量纲单位"
+          },
+          "source": {
+            "type": "string",
+            "description": "数据来源工具名"
+          },
+          "asOf": {
+            "type": "string",
+            "description": "数据观测时间 ISO"
+          },
+          "baseRevision": {
+            "type": "string",
+            "description": "所属币种账本修订号（公共行情为 null）",
+            "nullable": true
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "display",
+          "unit",
+          "source",
+          "asOf"
         ]
       }
     }

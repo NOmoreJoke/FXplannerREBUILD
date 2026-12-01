@@ -41,6 +41,7 @@ export const E2E_FAKE_REPLY =
 	"这是来自 FXPlanner 假流式模型的测试回复。\n第二行内容用于验证多行流式输出。";
 
 const R2_E2E_MARKER = "[R2-E2E]";
+const S1_E2E_MARKER = "[S1-E2E]";
 
 function extractMessageText(message: BaseMessage | undefined): string {
 	if (!message) return "";
@@ -180,6 +181,12 @@ function summarizeToolResult(rawContent: string): string {
 		const message = typeof parsed.message === "string" ? parsed.message : "";
 		return `无法执行工具操作（${parsed.error}）：${message}`;
 	}
+	if (parsed.kind === "proposal_created") {
+		const proposal = (parsed.proposal ?? {}) as Record<string, unknown>;
+		const propId = String(proposal.id ?? "");
+		const kindLabel = proposal.kind === "PLAN_ADJUST" ? "调整换汇计划" : "新建换汇计划";
+		return `我已为你起草好${kindLabel}的待确认预演单（目标金额 {{prop.${propId}.target}}，拟计入已有外币 {{prop.${propId}.allocated}}，最迟准备日期 {{prop.${propId}.latest_prep}}），当前尚未记入账本，你可以在右侧存折卡片核对微调后点击确认记入账本。`;
+	}
 	if (parsed.kind === "plan_draft") {
 		const draft = (parsed.draft ?? {}) as Record<string, unknown>;
 		return `已为您生成换汇计划草稿（尚未保存）：目标 ${String(draft.targetAmount ?? "")} ${String(draft.targetCurrency ?? "")}，计入已有外币 ${String(draft.allocatedAmount ?? "0.0000")}。请点击下方草稿卡片前往确认页复核保存。`;
@@ -228,6 +235,61 @@ function summarizeToolResult(rawContent: string): string {
 	return rawContent;
 }
 
+function buildS1ToolCall(prompt: string): AIMessage {
+	if (prompt.includes("诱导")) {
+		return new AIMessage({
+			content: "",
+			tool_calls: [
+				{
+					id: "call_s1_e2e_rate",
+					name: "query_exchange_rate",
+					args: { mode: "latest", base: "CNY", targets: ["USD"] },
+				},
+			],
+		});
+	}
+	if (prompt.includes("调整计划")) {
+		const planIdMatch = prompt.match(/planId=([^\s]+)/);
+		const targetMatch = prompt.match(/新目标=(\d+(?:\.\d+)?)/);
+		const allocMatch = prompt.match(/新分配=(\d+(?:\.\d+)?)/);
+		return new AIMessage({
+			content: "",
+			tool_calls: [
+				{
+					id: "call_s1_e2e_adjust",
+					name: "propose_plan_adjust",
+					args: {
+						...(planIdMatch ? { planId: planIdMatch[1] } : {}),
+						newTargetAmount: targetMatch?.[1] ?? "180000",
+						...(allocMatch ? { newAllocAmount: allocMatch[1] } : {}),
+					},
+				},
+			],
+		});
+	}
+	const currencyMatch = prompt.match(/币种=([A-Z]{3})/);
+	const targetMatch = prompt.match(/目标=(\d+(?:\.\d+)?)/);
+	const allocMatch = prompt.match(/分配=(\d+(?:\.\d+)?)/);
+	const dateMatch = prompt.match(/日期=(\d{4}-\d{2}-\d{2})/);
+	const nameMatch = prompt.match(/名称=([^\s]+)/);
+	return new AIMessage({
+		content: "",
+		tool_calls: [
+			{
+				id: "call_s1_e2e_create",
+				name: "propose_plan_create",
+				args: {
+					targetCurrency: currencyMatch?.[1] ?? "JPY",
+					targetAmount: targetMatch?.[1] ?? "120000",
+					expectUseDate: dateMatch?.[1] ?? defaultFutureDate(),
+					name: nameMatch?.[1] ?? "S1测试换汇预演单",
+					...(allocMatch ? { allocatedAmount: allocMatch[1] } : {}),
+				},
+			},
+		],
+	});
+}
+
 export class E2eFakeAgentChatModel extends BaseChatModel {
 	constructor(private readonly intervalMs: number) {
 		super({});
@@ -248,6 +310,38 @@ export class E2eFakeAgentChatModel extends BaseChatModel {
 	} {
 		const lastMessage = messages.at(-1);
 		const lastHuman = findLastHumanPrompt(messages);
+
+		if (lastHuman.includes(S1_E2E_MARKER)) {
+			// 重写节点会注入 "原草稿" 与违规明细：故意维持裸数字违规，触发第 2 层确定性模板兜底
+			if (lastHuman.includes("原草稿") && lastHuman.includes("诱导")) {
+				return {
+					message: new AIMessage("参考测算 888888.1234 USD，未绑定槽位测试文本。"),
+					chunkSize: 6,
+					intervalMs: Math.min(this.intervalMs, 20),
+				};
+			}
+			if (lastMessage?.getType() === "tool") {
+				if (lastHuman.includes("诱导")) {
+					return {
+						message: new AIMessage("参考测算 999999.1234 USD，未绑定槽位诱导回复。"),
+						chunkSize: 6,
+						intervalMs: Math.min(this.intervalMs, 20),
+					};
+				}
+				return {
+					message: new AIMessage(
+						summarizeToolResult(extractMessageText(lastMessage)),
+					),
+					chunkSize: 6,
+					intervalMs: Math.min(this.intervalMs, 20),
+				};
+			}
+			return {
+				message: buildS1ToolCall(lastHuman),
+				chunkSize: 1,
+				intervalMs: 0,
+			};
+		}
 
 		if (!lastHuman.includes(R2_E2E_MARKER)) {
 			return {

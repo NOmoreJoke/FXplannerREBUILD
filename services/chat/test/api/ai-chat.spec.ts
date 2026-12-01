@@ -341,8 +341,15 @@ describe("AiController（接口，ai-assistant 技术方案 §8.2）", () => {
 		const events = frames.map((frame) => frame.event);
 		expect(events[0]).toBe("meta");
 		expect(events.at(-1)).toBe("done");
-		// meta 与 done 之间全部为 token 帧
-		expect(events.slice(1, -1).every((event) => event === "token")).toBe(true);
+		// meta 与 done 之间仅允许 step / verification / token 帧（W42 D-A1 进度流式+正文先检后吐）
+		const middleEvents = events.slice(1, -1);
+		expect(
+			middleEvents.every(
+				(event) =>
+					event === "token" || event === "step" || event === "verification",
+			),
+		).toBe(true);
+		expect(middleEvents.some((event) => event === "token")).toBe(true);
 
 		const meta = frames[0].data as {
 			conversationId: string;
@@ -361,7 +368,7 @@ describe("AiController（接口，ai-assistant 技术方案 §8.2）", () => {
 		expect(done.usage).toMatchObject({ inputTokens: 12, outputTokens: 8 });
 
 		const deltas = frames
-			.slice(1, -1)
+			.filter((frame) => frame.event === "token")
 			.map((frame) => frame.data.delta as string);
 		expect(deltas.join("")).toBe(reply);
 
