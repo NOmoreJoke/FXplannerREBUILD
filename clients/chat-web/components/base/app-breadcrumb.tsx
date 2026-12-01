@@ -96,7 +96,7 @@ export function AppBreadcrumb({ actions }: { actions?: ReactNode }) {
 	if (crumbs.length === 0 && !actions) return null;
 
 	return (
-		<div className="flex items-center justify-between gap-4 border-b border-border bg-background px-8 py-3">
+		<div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-4 py-2.5 md:px-8 md:py-3">
 			<Breadcrumb aria-label="面包屑">
 				<BreadcrumbList>
 					{crumbs.map((crumb, index) => {

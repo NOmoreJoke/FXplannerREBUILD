@@ -135,9 +135,9 @@ export function CollabWorkspace() {
 	return (
 		<div
 			data-testid="chat-page"
-			className="flex h-[calc(100vh-3.5rem)] min-h-[520px] flex-col overflow-hidden md:flex-row"
+			className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row"
 		>
-			<div className="hidden md:flex">
+			<div className="hidden min-h-0 md:flex">
 				<ConversationList
 					items={conversations.data?.items ?? []}
 					activeId={chat.activeId}
@@ -165,7 +165,7 @@ export function CollabWorkspace() {
 			{/* 移动端（< 768px）对话 | 预演单 切换条 */}
 			<div
 				data-testid="collab-mobile-tabs"
-				className="flex items-center justify-between gap-2 border-b border-fact bg-surface-fact px-3 py-2 md:hidden"
+				className="flex shrink-0 items-center justify-between gap-2 border-b border-fact bg-surface-fact px-3 py-2 md:hidden"
 			>
 				<div className="inline-flex flex-1 rounded-lg border border-fact bg-neutral-note p-0.5 text-xs">
 					<button
@@ -214,11 +214,11 @@ export function CollabWorkspace() {
 			{/* 中间主对话栏 */}
 			<section
 				className={cn(
-					"min-w-0 flex-1 flex-col",
+					"min-h-0 min-w-0 flex-1 flex-col",
 					mobilePane === "chat" ? "flex" : "hidden md:flex",
 				)}
 			>
-				<header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+				<header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
 					<div className="flex flex-wrap items-center gap-2">
 						<h1 className="text-base font-semibold text-foreground">AI 助手</h1>
 						{currentOrg && (
