@@ -116,11 +116,18 @@ export default function ProtectedLayout({
 
 	const displayName = user.name || user.email || "已认证用户";
 	const initial = (user.name || user.email || "?").charAt(0).toUpperCase();
+	const isFullHeightWorkspace =
+		pathname === "/chat" || pathname.startsWith("/chat/");
 
 	return (
-		<div className="flex min-h-screen flex-col bg-background md:flex-row">
-			{/* 移动端（< 768px）顶栏精简导航条：保留全部路由可达且避免 240px 侧栏挤压 390px 视口 */}
-			<div className="flex flex-col border-b border-border bg-background px-4 py-2 md:hidden">
+		<div
+			className={cn(
+				"flex flex-col bg-background md:flex-row",
+				isFullHeightWorkspace ? "h-dvh overflow-hidden" : "min-h-screen",
+			)}
+		>
+			{/* 移动端（< 768px）顶栏精简导航条：保留主导航路由与退出登录并避免 240px 侧栏挤压 390px 视口；单实例 OrganizationSwitcher 保留在桌面侧栏以防 testid 冲突，移动端组织切换纳入 Stage 2 */}
+			<div className="flex shrink-0 flex-col border-b border-border bg-background px-4 py-2 md:hidden">
 				<div className="flex items-center justify-between gap-2">
 					<Link
 						href="/home"
@@ -245,7 +252,12 @@ export default function ProtectedLayout({
 				</div>
 			</aside>
 
-			<main className="min-w-0 flex-1">
+			<main
+				className={cn(
+					"min-w-0 flex-1",
+					isFullHeightWorkspace && "flex min-h-0 flex-col",
+				)}
+			>
 				{/* 组织作用域边界（评审 R2-I07）：面包屑、提醒铃铛与页面内容都随当前组织变化，
 				    组织切换时整棵子树重新挂载——旧组织的数据、本地状态与命令式副作用不残留。
 				    豁免路由不重挂载（评审 R3-I01） */}

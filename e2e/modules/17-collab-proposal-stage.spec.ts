@@ -180,6 +180,8 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 		await page.getByTestId("proposal-confirm-button").click();
 		const staleResp = await staleConfirmRespPromise;
 		expect(staleResp.status()).toBe(409);
+		const staleBody = (await staleResp.json()) as { code?: string };
+		expect(staleBody.code).toBe("PROPOSAL_STALE");
 
 		// 必须展示变更对照表，且勾选前确认钮禁用
 		await expect(page.getByTestId("proposal-diff-panel")).toBeVisible();
@@ -260,10 +262,30 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 		await page.goto(`${BASE_URL}/chat`, { waitUntil: "domcontentloaded" });
 		await hideQueryDevtools(page);
 
+		const assertMobileBounds = (
+			box: { x: number; y: number; width: number; height: number } | null,
+			checkBottomViewport: boolean,
+		) => {
+			if (!box) {
+				throw new Error("Expected mobile element boundingBox to be non-null");
+			}
+			expect(box.x).toBeGreaterThanOrEqual(0);
+			expect(box.y).toBeGreaterThanOrEqual(0);
+			expect(box.x + box.width).toBeLessThanOrEqual(390);
+			if (checkBottomViewport) {
+				expect(box.y + box.height).toBeLessThanOrEqual(844);
+			}
+		};
+
 		await expect(page.getByTestId("collab-mobile-tabs")).toBeVisible();
-		const inputBox = await page.getByTestId("chat-input").boundingBox();
-		expect(inputBox).not.toBeNull();
-		expect((inputBox?.x ?? 0) + (inputBox?.width ?? 0)).toBeLessThanOrEqual(390);
+		assertMobileBounds(
+			await page.getByTestId("collab-mobile-tabs").boundingBox(),
+			true,
+		);
+		assertMobileBounds(
+			await page.getByTestId("chat-input").boundingBox(),
+			true,
+		);
 		await sendS1AndWaitSettled(
 			page,
 			"[S1-E2E] 新建计划 币种=USD 目标=5000 分配=0 名称=移动端备款",
@@ -280,9 +302,10 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 			() => document.documentElement.scrollWidth > document.documentElement.clientWidth,
 		);
 		expect(overflow).toBe(false);
-		const stageBox = await page.getByTestId("proposal-card-active").boundingBox();
-		expect(stageBox).not.toBeNull();
-		expect((stageBox?.x ?? 0) + (stageBox?.width ?? 0)).toBeLessThanOrEqual(390);
+		assertMobileBounds(
+			await page.getByTestId("proposal-card-active").boundingBox(),
+			false,
+		);
 
 		const plansResp = await api<PlanListDto>("/api/plans", {
 			method: "GET",

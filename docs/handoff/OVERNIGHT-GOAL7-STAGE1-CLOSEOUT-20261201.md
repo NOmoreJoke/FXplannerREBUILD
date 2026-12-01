@@ -19,7 +19,7 @@
 | **W41** | `ProposalModule` 生命周期（`PLAN_CREATE`/`PLAN_ADJUST` 试算、24h/5min 过期惰性收敛、409 `PROPOSAL_STALE` diff 对照、20 条上限与批量收起、单事务入账 + 双审计、`PlanService.createInTx/adjustInTx`） | PR #22 / `0d14206` | 3 轮迭代后 `# APPROVED_NO_CHANGES`，CI 全绿 |
 | **W42** | `services/chat/src/ai/agents/` 知禾 LangGraph 多子图编排（5 层上下文 12k 预算 / D-A3 槽位冻结、确定性 0 跳路由、前置双锁与高危治理硬墙、同源合规与裸数字防幻觉引擎、7 模板降级、`propose_plan_create/adjust`、SSE 扩展帧与 `[S1-E2E]`） | PR #23 / `920c974` | 3 轮迭代后 `# APPROVED_NO_CHANGES`，CI 全绿 |
 | **W43** | 锁定 Steer/Concept **A1 + B1** 双模存折协作台（顶栏 `账本 \| 知禾协作` + Jade 角标 / `20 已满`、条件队列栏、手账预演单、250ms 防抖 `useDebouncedProposalPreview`、11 态检视台、开放重定向 URL 加固与全态单测） | PR #24 / `0b03757` | 2 轮迭代后 `# APPROVED_NO_CHANGES`，CI 全绿 |
-| **W44** | 90 例中文评测集（`zhihe-eval-cases.json` + `zhihe-routing-eval.spec.ts`）、桌面 1440px + 移动 390px 双视口 Playwright E2E（`17-collab-proposal-stage.spec.ts`）、`FEATURE-MAP.md` 与收官交接 | PR #25（当前） | 待审查与 CI 全绿后合入 `dev` |
+| **W44** | 90 例中文评测集（`zhihe-eval-cases.json` + `zhihe-routing-eval.spec.ts`）、桌面 1440px + 移动 390px 双视口 Playwright E2E（`17-collab-proposal-stage.spec.ts`）、响应式受保护壳层（`layout.tsx` 移动顶栏 + `AppBreadcrumb` 换行 + `/chat` `h-dvh` 移动端首屏高度链路）、`FEATURE-MAP.md` 与收官交接 | PR #25（当前） | 待审查与 CI 全绿后合入 `dev` |
 
 ---
 
@@ -72,3 +72,4 @@ rm -rf e2e/test-results
 3. `CollabWorkspace` 将 `lastSentPrompt` 按 `conversationId` 分桶（避免切会话误重发前一条文案）。
 4. `ProposalStage` `limit` 退出阈值优先取 `streamStageSignal.meta.limit`（而非写死回落 `20`）。
 5. 退场/整合已不再挂载的旧组件 `clients/chat-web/components/business/chat/chat-workspace.tsx`。
+6. 受保护移动端（`< md`）顶栏补充紧凑版 `OrganizationSwitcher`（当前单实例保留在桌面侧栏以防重复 `data-testid` 破坏 E2E 严格定位，移动端暂为单/默认组织主导航与登出可达）。
