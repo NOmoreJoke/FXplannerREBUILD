@@ -39,7 +39,7 @@ describe('checkRepositoryStructure', () => {
     const mutatedAgentsMd = baseAgentsMd
       .replace(
         '│  │  ├─ ai/',
-        '│  │  ├─ proposal/                  # 目标态未落地目录\n│  │  ├─ ai/',
+        '│  │  ├─ nonexistent-future-module/ # 目标态未落地目录\n│  │  ├─ ai/',
       )
       .replace(
         /^├─\s+scripts\/\s+#\s+工程脚本（[^）]+）/m,
@@ -55,7 +55,7 @@ describe('checkRepositoryStructure', () => {
       agentsMdContent: mutatedAgentsMd,
     });
 
-    expect(errors.some((e) => e.includes('services/chat/src/proposal'))).toBe(true);
+    expect(errors.some((e) => e.includes('services/chat/src/nonexistent-future-module'))).toBe(true);
     expect(errors.some((e) => e.includes('nonexistent-future-gate'))).toBe(true);
     expect(errors.some((e) => e.includes('clients/chat-web/components/business/collab'))).toBe(
       true,

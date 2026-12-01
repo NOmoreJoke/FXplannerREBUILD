@@ -96,6 +96,7 @@ interface OrgFixture {
 	exportRequestId: string;
 	clearRequestId: string;
 	conversationId: string;
+	proposalId: string;
 }
 
 interface MatrixEndpoint {
@@ -238,6 +239,7 @@ describe("Organization Cross-Tenant API Matrix (W31-Part1)", () => {
 			invitations,
 			dataRequests,
 			aiMessages,
+			agentProposals,
 			userSettings,
 			nonDeniedAuditLogs,
 		] = await Promise.all([
@@ -331,6 +333,11 @@ describe("Organization Cross-Tenant API Matrix (W31-Part1)", () => {
 						select: { id: true, conversationId: true, role: true, content: true },
 					})
 				: Promise.resolve([]),
+			prisma.agentProposal.findMany({
+				where: { organizationId: orgId },
+				orderBy: { id: "asc" },
+				select: { id: true, status: true, committedTargetId: true, resolvedAt: true },
+			}),
 			memberUserIds.length > 0
 				? prisma.userSettings.findMany({
 						where: { userId: { in: memberUserIds } },
@@ -411,6 +418,7 @@ describe("Organization Cross-Tenant API Matrix (W31-Part1)", () => {
 			dataRequests,
 			aiConversations,
 			aiMessages,
+			agentProposals,
 			userSettings,
 			nonDeniedAuditLogs,
 		};
@@ -603,6 +611,34 @@ describe("Organization Cross-Tenant API Matrix (W31-Part1)", () => {
 			},
 		});
 
+		const proposal = await prisma.agentProposal.create({
+			data: {
+				organizationId: ledger.orgId,
+				conversationId: conv.id,
+				createdById: dualMember.userId,
+				kind: "PLAN_CREATE",
+				status: "PENDING",
+				inputPayload: {
+					name: `${label}-proposal`,
+					targetCurrency: currencyCode,
+					targetAmount: currencyCode === "JPY" ? "100000" : "1000",
+					expectUseDate: PLAN_EXPECT_USE_DATE,
+					prepLeadDays: 3,
+					pacePreference: "balanced",
+					startDate: PLAN_START_DATE,
+					allocatedAmount: "0",
+				},
+				previewSnapshot: {
+					kind: "PLAN_CREATE",
+					targetCurrency: currencyCode,
+					targetAmount: currencyCode === "JPY" ? "100000.0000" : "1000.0000",
+					allocatedAmount: "0.0000",
+				},
+				baseRevisions: { [currencyCode]: "1" },
+				expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+			},
+		});
+
 		return {
 			orgId: ledger.orgId,
 			owner: ledger.owner,
@@ -625,6 +661,7 @@ describe("Organization Cross-Tenant API Matrix (W31-Part1)", () => {
 			exportRequestId: exportRow.id,
 			clearRequestId: clearRow.id,
 			conversationId: conv.id,
+			proposalId: proposal.id,
 		};
 	}
 
@@ -1380,6 +1417,112 @@ describe("Organization Cross-Tenant API Matrix (W31-Part1)", () => {
 			viewerDenied: false,
 			operatorDenied: false,
 			crossOrgPath: (f) => `/api/ai/conversations/${f.orgB.conversationId}`,
+		},
+
+		// 17. proposals (8 endpoints; Goal #7 W41)
+		{
+			domain: "proposals",
+			label: "GET /api/organizations/current/proposals",
+			method: "get",
+			path: () => "/api/organizations/current/proposals",
+			guardType: "strict",
+			permission: "agent.use",
+			viewerDenied: false,
+			operatorDenied: false,
+		},
+		{
+			domain: "proposals",
+			label: "GET /api/organizations/current/proposals/summary",
+			method: "get",
+			path: () => "/api/organizations/current/proposals/summary",
+			guardType: "strict",
+			permission: "agent.use",
+			viewerDenied: false,
+			operatorDenied: false,
+		},
+		{
+			domain: "proposals",
+			label: "GET /api/organizations/current/proposals/:id",
+			method: "get",
+			path: (f) => `/api/organizations/current/proposals/${f.orgA.proposalId}`,
+			guardType: "strict",
+			permission: "agent.use",
+			viewerDenied: false,
+			operatorDenied: false,
+			crossOrgPath: (f) =>
+				`/api/organizations/current/proposals/${f.orgB.proposalId}`,
+		},
+		{
+			domain: "proposals",
+			label: "POST /api/organizations/current/proposals/:id/preview",
+			method: "post",
+			path: (f) =>
+				`/api/organizations/current/proposals/${f.orgA.proposalId}/preview`,
+			guardType: "strict",
+			body: () => ({ inputPayload: { prepLeadDays: 5 } }),
+			permission: "agent.draft",
+			viewerDenied: true,
+			operatorDenied: false,
+			deniedAction: "permission.denied.agent.draft",
+			crossOrgPath: (f) =>
+				`/api/organizations/current/proposals/${f.orgB.proposalId}/preview`,
+		},
+		{
+			domain: "proposals",
+			label: "POST /api/organizations/current/proposals/:id/confirm",
+			method: "post",
+			path: (f) =>
+				`/api/organizations/current/proposals/${f.orgA.proposalId}/confirm`,
+			guardType: "strict",
+			body: () => ({}),
+			permission: "agent.draft",
+			viewerDenied: true,
+			operatorDenied: false,
+			deniedAction: "permission.denied.agent.draft",
+			crossOrgPath: (f) =>
+				`/api/organizations/current/proposals/${f.orgB.proposalId}/confirm`,
+		},
+		{
+			domain: "proposals",
+			label: "POST /api/organizations/current/proposals/:id/dismiss",
+			method: "post",
+			path: (f) =>
+				`/api/organizations/current/proposals/${f.orgA.proposalId}/dismiss`,
+			guardType: "strict",
+			body: () => ({}),
+			permission: "agent.draft",
+			viewerDenied: true,
+			operatorDenied: false,
+			deniedAction: "permission.denied.agent.draft",
+			crossOrgPath: (f) =>
+				`/api/organizations/current/proposals/${f.orgB.proposalId}/dismiss`,
+		},
+		{
+			domain: "proposals",
+			label: "POST /api/organizations/current/proposals/batch-dismiss",
+			method: "post",
+			path: () => "/api/organizations/current/proposals/batch-dismiss",
+			guardType: "strict",
+			body: (f) => ({ ids: [f.orgA.proposalId] }),
+			permission: "agent.draft",
+			viewerDenied: true,
+			operatorDenied: false,
+			deniedAction: "permission.denied.agent.draft",
+		},
+		{
+			domain: "proposals",
+			label: "POST /api/organizations/current/proposals/:id/recompute",
+			method: "post",
+			path: (f) =>
+				`/api/organizations/current/proposals/${f.orgA.proposalId}/recompute`,
+			guardType: "strict",
+			body: () => ({}),
+			permission: "agent.draft",
+			viewerDenied: true,
+			operatorDenied: false,
+			deniedAction: "permission.denied.agent.draft",
+			crossOrgPath: (f) =>
+				`/api/organizations/current/proposals/${f.orgB.proposalId}/recompute`,
 		},
 	];
 

@@ -71,7 +71,9 @@ describe("Swagger 接口说明", () => {
 		// + ToB R1 W27 双域数据请求物理拆分：个人域 5 端点（原 6 端点去掉 /impact）
 		//   + 组织域 6 端点（/api/organizations/current/data-requests/*）
 		//   + DELETE /api/organizations/current（发起组织删除）= 74 - 1 + 6 + 1 = 80。
-		expect(operations).toHaveLength(80);
+		// + Goal #7 W41 提案模块 8 端点（GET list / summary / :id，
+		//   POST batch-dismiss / :id/preview / :id/confirm / :id/dismiss / :id/recompute）= 88。
+		expect(operations).toHaveLength(88);
 		for (const { path, method, operation } of operations) {
 			expect(
 				operation.summary,

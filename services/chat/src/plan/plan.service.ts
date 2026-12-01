@@ -154,6 +154,30 @@ type CapsDb = Pick<
 	"account" | "plan" | "planAllocation" | "$queryRaw"
 >;
 
+/** 只读预览所需的最小数据面（含 organizationSettings，兼容 PrismaService 与 TransactionClient） */
+type PlanPreviewDb = CapsDb & Pick<Prisma.TransactionClient, "organizationSettings">;
+
+/** buildDetail / detailAfterWrite 数据面（PrismaService 与事务客户端均满足） */
+type PlanDetailDb = Pick<
+	Prisma.TransactionClient,
+	"plan" | "planAllocation" | "planInstallment" | "planChangeLog"
+>;
+
+/** 跨模块单事务编排写入选项（Goal #7 W41 ProposalModule 复用） */
+export interface PlanWriteTxOptions {
+	requestId?: string | null;
+	/** 外部事务已调用 lockOrganizationForActor 时设为 true，避免重复校验 membership */
+	skipOrgLock?: boolean;
+	/** 与 skipOrgLock=true 配套：外部锁内重读到的最新组织角色 */
+	verifiedRole?: OrganizationRole;
+	/** 额外审计 detail 字段（如 proposalId / userEdited / fieldDiff） */
+	auditDetailExtra?: Record<string, unknown>;
+	/** 关联的 Agent 运行 ID（会覆盖 dto.agentRunId） */
+	agentRunId?: string | null;
+	/** 权限被拒回调（供外层捕获 PermissionDeniedException 后记录真实角色） */
+	onDeniedRole?: (role: OrganizationRole) => void;
+}
+
 /** caps 的内存形态（Decimal），出口序列化为固定 4 位小数字符串 */
 interface AllocatableCaps {
 	allocatableBalance: Prisma.Decimal;
@@ -198,11 +222,12 @@ export class PlanService {
 	async preview(
 		scope: ReadScope,
 		dto: SchedulePreviewDto,
+		db: PlanPreviewDb = this.prisma,
 	): Promise<SchedulePreviewResultDto> {
 		// 目标币种 ≠ 本位币（组织偏好：OrganizationSettings 优先，默认组织兼容回落到
 		// 所有者个人设置；preview 不拦未建账，缺偏好跳过比对）
 		const preferences = await resolveOrganizationPreferences(
-			this.prisma,
+			db,
 			scope.organizationId,
 		);
 		const params = this.parsePlanParams(
@@ -226,7 +251,7 @@ export class PlanService {
 			pacePreference: params.pacePreference,
 		});
 		const caps = await this.computeCaps(
-			this.prisma,
+			db,
 			scope,
 			params.targetCurrency,
 			params.targetAmount,
@@ -253,155 +278,180 @@ export class PlanService {
 		dto: CreatePlanDto,
 		requestId: string | null = null,
 	): Promise<PlanDto> {
-		const params = this.parsePlanParams(dto, null);
-		const allocatedAmount =
-			dto.allocatedAmount !== undefined && dto.allocatedAmount !== null
-				? this.parseNonNegativeAmount(dto.allocatedAmount, "分配金额")
-				: new Prisma.Decimal(0);
-		const agentRunId =
-			dto.agentRunId === undefined || dto.agentRunId === null
-				? null
-				: dto.agentRunId.trim();
-		if (agentRunId !== null && !AGENT_RUN_ID_PATTERN.test(agentRunId)) {
-			throw new PlanInvalidParamsException("agentRunId 格式非法");
-		}
-
 		let deniedRole: OrganizationRole = actor.role;
 		try {
-			return await this.prisma.$transaction(async (tx) => {
-				const latestRole = await lockOrganizationForActor(tx, actor);
-				if (!can(latestRole, "plan.create")) {
-					deniedRole = latestRole;
-					throw new PermissionDeniedException();
-				}
-
-				const preferences = await resolveOrganizationPreferences(
-					tx,
-					actor.organizationId,
-				);
-				if (!preferences) {
-					throw new OnboardingNotCompletedException(
-						"尚未完成首次设置，请先前往 /onboarding 完成建账后再创建计划",
-					);
-				}
-				if (params.targetCurrency === preferences.baseCurrency) {
-					throw new PlanInvalidParamsException(
-						`目标币种不能与本位币相同（本位币：${preferences.baseCurrency}）`,
-					);
-				}
-
-				await lockOrgLedgerAccounts(
-					tx,
-					actor.organizationId,
-					[params.targetCurrency],
-				);
-				// 事务内重检（READ COMMITTED 下读到其他事务已提交的最新余额/分配）
-				const caps = await this.computeCaps(
-					tx,
-					actor,
-					params.targetCurrency,
-					params.targetAmount,
-				);
-				if (allocatedAmount.gt(caps.maxAllocatable)) {
-					throw new PlanInsufficientBalanceException(this.toCapsDto(caps));
-				}
-
-				// latestPrepDate 服务端重算（前端值不参与落库）
-				const latestPrepDate = computeLatestPrepDate(
-					params.expectUseDate,
-					params.prepLeadDays,
-				);
-				// 分批总额 = 目标金额 − 已使用（创建场景恒 0）− 剩余分配（= 本次 allocatedAmount）
-				const installments = this.buildInstallmentsOrThrow({
-					targetAmount: params.targetAmount,
-					allocatedAmount,
-					decimalPlaces: params.decimalPlaces,
-					startDate: params.startDate,
-					latestPrepDate,
-					pacePreference: params.pacePreference,
-				});
-
-				const plan = await tx.plan.create({
-					data: {
-						organizationId: actor.organizationId,
-						createdById: actor.userId,
-						name: dto.name?.trim() ? dto.name.trim() : null,
-						targetCurrency: params.targetCurrency,
-						targetAmount: params.targetAmount,
-						expectUseDate: params.expectUseDate,
-						prepLeadDays: params.prepLeadDays,
-						latestPrepDate,
-						pacePreference: params.pacePreference,
-						// M5 起落库（plan-management §3.3）：修改接口重建排期时 earliest 优先取本字段，
-						// 禁止无基准重建导致批次日期漂移（存量计划为 NULL，重建回退「明天起首个工作日」）
-						planStartDate: params.startDate,
+			return await this.prisma.$transaction((tx) =>
+				this.createInTx(tx, actor, dto, {
+					requestId,
+					onDeniedRole: (role) => {
+						deniedRole = role;
 					},
-				});
-
-				// amount = 0 也必须创建：planId @unique 保证计划与分配 1:1，
-				// 读取方（home 等）按「存在分配行」计算 allocated/remaining，缺行只能兜底 0，
-				// 统一落一行 amount=0 保持数据形态一致（usedAmount 恒 0，无余额占用）
-				await tx.planAllocation.create({
-					data: {
-						planId: plan.id,
-						amount: allocatedAmount,
-						usedAmount: new Prisma.Decimal(0),
-					},
-				});
-
-				// 固定 3/2/1 条排期（R2/R5）
-				await tx.planInstallment.createMany({
-					data: installments.map((installment) => ({
-						planId: plan.id,
-						seq: installment.seq,
-						scheduledAt: installment.scheduledAt,
-						amount: installment.amount,
-					})),
-				});
-
-				await this.auditService.recordInTx(tx, {
-					organizationId: actor.organizationId,
-					actorUserId: actor.userId,
-					actorType: "USER",
-					action: "plan.create",
-					targetType: "plan",
-					targetId: plan.id,
-					result: "SUCCESS",
-					requestId: requestId ?? null,
-					agentRunId,
-					detail: {
-						...(agentRunId ? { source: "agent_draft" } : {}),
-						targetCurrency: plan.targetCurrency,
-						targetAmount: plan.targetAmount.toFixed(4),
-						allocatedAmount: allocatedAmount.toFixed(4),
-						pacePreference: plan.pacePreference,
-						prepLeadDays: plan.prepLeadDays,
-					},
-				});
-
-				return {
-					id: plan.id,
-					name: plan.name,
-					targetCurrency: plan.targetCurrency,
-					targetAmount: plan.targetAmount.toFixed(4),
-					allocatedAmount: allocatedAmount.toFixed(4),
-					remainingAmount: allocatedAmount.toFixed(4),
-					expectUseDate: plan.expectUseDate.toISOString(),
-					latestPrepDate: plan.latestPrepDate.toISOString(),
-					prepLeadDays: plan.prepLeadDays,
-					pacePreference: plan.pacePreference as PlanDto["pacePreference"],
-					status: plan.status as PlanDto["status"],
-					installments: installments.map((installment) =>
-						this.toInstallmentDto(installment),
-					),
-				};
-			});
+				}),
+			);
 		} catch (error) {
 			if (error instanceof PermissionDeniedException) {
 				await this.recordDeniedAudit(actor, deniedRole, "plan.create", requestId);
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * 事务内创建计划（供 create 与 ProposalModule.confirm 单事务原子调用）：
+	 * 当 options.skipOrgLock=true 时须传入锁内已重读的 verifiedRole。
+	 */
+	async createInTx(
+		tx: Prisma.TransactionClient,
+		actor: ActorContext,
+		dto: CreatePlanDto,
+		options: PlanWriteTxOptions = {},
+	): Promise<PlanDto> {
+		const requestId = options.requestId ?? null;
+		const params = this.parsePlanParams(dto, null);
+		const allocatedAmount =
+			dto.allocatedAmount !== undefined && dto.allocatedAmount !== null
+				? this.parseNonNegativeAmount(dto.allocatedAmount, "分配金额")
+				: new Prisma.Decimal(0);
+		const rawAgentRunId =
+			options.agentRunId !== undefined ? options.agentRunId : dto.agentRunId;
+		const agentRunId =
+			rawAgentRunId === undefined || rawAgentRunId === null
+				? null
+				: rawAgentRunId.trim();
+		if (agentRunId !== null && !AGENT_RUN_ID_PATTERN.test(agentRunId)) {
+			throw new PlanInvalidParamsException("agentRunId 格式非法");
+		}
+
+		const latestRole =
+			options.skipOrgLock && options.verifiedRole
+				? options.verifiedRole
+				: await lockOrganizationForActor(tx, actor);
+		if (!can(latestRole, "plan.create")) {
+			options.onDeniedRole?.(latestRole);
+			throw new PermissionDeniedException();
+		}
+
+		const preferences = await resolveOrganizationPreferences(
+			tx,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再创建计划",
+			);
+		}
+		if (params.targetCurrency === preferences.baseCurrency) {
+			throw new PlanInvalidParamsException(
+				`目标币种不能与本位币相同（本位币：${preferences.baseCurrency}）`,
+			);
+		}
+
+		await lockOrgLedgerAccounts(
+			tx,
+			actor.organizationId,
+			[params.targetCurrency],
+		);
+		// 事务内重检（READ COMMITTED 下读到其他事务已提交的最新余额/分配）
+		const caps = await this.computeCaps(
+			tx,
+			actor,
+			params.targetCurrency,
+			params.targetAmount,
+		);
+		if (allocatedAmount.gt(caps.maxAllocatable)) {
+			throw new PlanInsufficientBalanceException(this.toCapsDto(caps));
+		}
+
+		// latestPrepDate 服务端重算（前端值不参与落库）
+		const latestPrepDate = computeLatestPrepDate(
+			params.expectUseDate,
+			params.prepLeadDays,
+		);
+		// 分批总额 = 目标金额 − 已使用（创建场景恒 0）− 剩余分配（= 本次 allocatedAmount）
+		const installments = this.buildInstallmentsOrThrow({
+			targetAmount: params.targetAmount,
+			allocatedAmount,
+			decimalPlaces: params.decimalPlaces,
+			startDate: params.startDate,
+			latestPrepDate,
+			pacePreference: params.pacePreference,
+		});
+
+		const plan = await tx.plan.create({
+			data: {
+				organizationId: actor.organizationId,
+				createdById: actor.userId,
+				name: dto.name?.trim() ? dto.name.trim() : null,
+				targetCurrency: params.targetCurrency,
+				targetAmount: params.targetAmount,
+				expectUseDate: params.expectUseDate,
+				prepLeadDays: params.prepLeadDays,
+				latestPrepDate,
+				pacePreference: params.pacePreference,
+				// M5 起落库（plan-management §3.3）：修改接口重建排期时 earliest 优先取本字段，
+				// 禁止无基准重建导致批次日期漂移（存量计划为 NULL，重建回退「明天起首个工作日」）
+				planStartDate: params.startDate,
+			},
+		});
+
+		// amount = 0 也必须创建：planId @unique 保证计划与分配 1:1，
+		// 读取方（home 等）按「存在分配行」计算 allocated/remaining，缺行只能兜底 0，
+		// 统一落一行 amount=0 保持数据形态一致（usedAmount 恒 0，无余额占用）
+		await tx.planAllocation.create({
+			data: {
+				planId: plan.id,
+				amount: allocatedAmount,
+				usedAmount: new Prisma.Decimal(0),
+			},
+		});
+
+		// 固定 3/2/1 条排期（R2/R5）
+		await tx.planInstallment.createMany({
+			data: installments.map((installment) => ({
+				planId: plan.id,
+				seq: installment.seq,
+				scheduledAt: installment.scheduledAt,
+				amount: installment.amount,
+			})),
+		});
+
+		await this.auditService.recordInTx(tx, {
+			organizationId: actor.organizationId,
+			actorUserId: actor.userId,
+			actorType: "USER",
+			action: "plan.create",
+			targetType: "plan",
+			targetId: plan.id,
+			result: "SUCCESS",
+			requestId,
+			agentRunId,
+			detail: {
+				...(agentRunId ? { source: "agent_draft" } : {}),
+				...(options.auditDetailExtra ?? {}),
+				targetCurrency: plan.targetCurrency,
+				targetAmount: plan.targetAmount.toFixed(4),
+				allocatedAmount: allocatedAmount.toFixed(4),
+				pacePreference: plan.pacePreference,
+				prepLeadDays: plan.prepLeadDays,
+			},
+		});
+
+		return {
+			id: plan.id,
+			name: plan.name,
+			targetCurrency: plan.targetCurrency,
+			targetAmount: plan.targetAmount.toFixed(4),
+			allocatedAmount: allocatedAmount.toFixed(4),
+			remainingAmount: allocatedAmount.toFixed(4),
+			expectUseDate: plan.expectUseDate.toISOString(),
+			latestPrepDate: plan.latestPrepDate.toISOString(),
+			prepLeadDays: plan.prepLeadDays,
+			pacePreference: plan.pacePreference as PlanDto["pacePreference"],
+			status: plan.status as PlanDto["status"],
+			installments: installments.map((installment) =>
+				this.toInstallmentDto(installment),
+			),
+		};
 	}
 
 	// ────────────────────────── M5 计划管理（plan-management §4.1~4.6）──────────────────────────
@@ -481,30 +531,34 @@ export class PlanService {
 	private async detailAfterWrite(
 		scope: ReadScope,
 		planId: string,
+		db: PlanDetailDb = this.prisma,
 	): Promise<PlanDetailDto> {
-		const plan = await this.prisma.plan.findFirst({
+		const plan = await db.plan.findFirst({
 			where: { id: planId, ...orgWhere(scope) },
 		});
 		if (!plan) {
 			throw new PlanNotFoundException();
 		}
-		return this.buildDetail(plan);
+		return this.buildDetail(plan, db);
 	}
 
 	/**
 	 * 详情组装：查询已按 orgWhere(scope) 校验计划归属，直接组装详情，
 	 * 不重复归属查询（写路径收尾通过 detailAfterWrite 重读最新状态）。
 	 */
-	private async buildDetail(plan: Plan): Promise<PlanDetailDto> {
+	private async buildDetail(
+		plan: Plan,
+		db: PlanDetailDb = this.prisma,
+	): Promise<PlanDetailDto> {
 		const planId = plan.id;
 		const [allocation, installments, changeLogs] = await Promise.all([
-			this.prisma.planAllocation.findUnique({ where: { planId } }),
-			this.prisma.planInstallment.findMany({
+			db.planAllocation.findUnique({ where: { planId } }),
+			db.planInstallment.findMany({
 				where: { planId },
 				orderBy: { seq: "asc" },
 			}),
 			// @org-scope-exempt: 已在 getDetail/detailAfterWrite 按当前组织作用域校验父 Plan 归属，按 planId 查关联变更日志
-			this.prisma.planChangeLog.findMany({
+			db.planChangeLog.findMany({
 				where: { planId },
 				orderBy: [{ createdAt: "desc" }, { id: "desc" }],
 			}),
@@ -586,10 +640,11 @@ export class PlanService {
 		scope: ReadScope,
 		planId: string,
 		dto: AdjustPreviewDto,
+		db: CapsDb = this.prisma,
 	): Promise<AdjustPreviewResultDto> {
 		const { change } = this.parseAdjustChange(dto);
 		const { plan, allocation, context } = await this.loadAdjustContext(
-			this.prisma,
+			db,
 			scope,
 			planId,
 		);
@@ -617,171 +672,205 @@ export class PlanService {
 		dto: AdjustPlanDto,
 		requestId: string | null = null,
 	): Promise<PlanDetailDto> {
-		const { change, confirmReopen } = this.parseAdjustChange(dto);
-		const expectedUpdatedAt = this.parseTimestamp(
-			dto.expectedUpdatedAt,
-			"expectedUpdatedAt",
-		);
-
 		let deniedRole: OrganizationRole = actor.role;
 		try {
-			await this.prisma.$transaction(async (tx) => {
-				const latestRole = await lockOrganizationForActor(tx, actor);
-				if (!can(latestRole, "plan.adjust")) {
-					deniedRole = latestRole;
-					throw new PermissionDeniedException();
-				}
-
-				const preferences = await resolveOrganizationPreferences(
-					tx,
-					actor.organizationId,
-				);
-				if (!preferences) {
-					throw new OnboardingNotCompletedException(
-						"尚未完成首次设置，请先前往 /onboarding 完成建账后再修改计划",
-					);
-				}
-				if (!(await lockOrgPlanAccount(tx, actor, planId))) {
-					throw new PlanNotFoundException();
-				}
-				await this.lockScopedPlanRow(tx, actor, planId);
-				const current = await tx.plan.findFirst({
-					where: { id: planId, ...orgWhere(actor) },
-				});
-				if (!current) {
-					throw new PlanNotFoundException();
-				}
-				assertParentChildSameOrg(current.organizationId, actor.organizationId);
-
-				// 条件更新 = 乐观锁检查 + 行写（原子；检查与写入合并为单条语句）
-				const checkpoint = await tx.plan.updateMany({
-					where: {
-						id: planId,
-						...orgWhere(actor),
-						updatedAt: expectedUpdatedAt,
+			return await this.prisma.$transaction((tx) =>
+				this.adjustInTx(tx, actor, planId, dto, {
+					requestId,
+					onDeniedRole: (role) => {
+						deniedRole = role;
 					},
-					data: {
-						status: current.status,
-					},
-				});
-				if (checkpoint.count === 0) {
-					throw new PlanStateConflictException();
-				}
-
-				// 重算重校验：条件更新后重读全部输入（分配/账户/他计划分配均为最新已提交值）
-				const fresh = await this.loadAdjustContext(tx, actor, planId);
-				const result = this.computeAdjustPreviewOrThrow({
-					plan: this.toAdjustPlanState(fresh.plan, fresh.allocation),
-					change,
-					context: fresh.context,
-				});
-
-				// confirmReopen 组合规则（§3.4）：仅在真实触发重开时生效；ACTIVE 携带一律忽略
-				if (result.reopen) {
-					if (confirmReopen !== true) {
-						throw new PlanInvalidParamsException(
-							"已完成计划重新开启必须显式确认：confirmReopen = true",
-						);
-					}
-					if (
-						change.newAllocAmount !== undefined ||
-						change.pacePreference !== null ||
-						change.prepLeadDays !== null
-					) {
-						throw new PlanInvalidParamsException(
-							"重新开启只调整目标金额，不能同时修改分配总额、节奏或准备缓冲",
-						);
-					}
-				}
-
-				// 落库：计划主行 + 分配行（金额/目标一律以事务内重算结果为准）
-				// @org-scope-exempt: post-lock 主键更新（adjust 已持 lockScopedPlanRow 锁并经 orgWhere + updateMany 乐观锁校验）
-				await tx.plan.update({
-					where: { id: planId },
-					data: {
-						targetAmount: result.after.targetAmount,
-						pacePreference: result.after.pacePreference,
-						prepLeadDays: result.after.prepLeadDays,
-						latestPrepDate: result.newLatestPrepDate,
-						planStartDate: result.after.planStartDate,
-						status: result.reopen ? "ACTIVE" : fresh.plan.status,
-					},
-				});
-				await tx.planAllocation.update({
-					where: { planId },
-					data: { amount: result.after.allocAmount },
-				});
-
-				// 排期重建（§3.4）：全量 deleteMany + createMany；缺口为 0 → 清空（不生成排期）
-				await tx.planInstallment.deleteMany({ where: { planId } });
-				if (result.impact.newSchedule) {
-					await tx.planInstallment.createMany({
-						data: result.impact.newSchedule.map((installment) => ({
-							planId,
-							seq: installment.seq,
-							scheduledAt: installment.scheduledAt,
-							amount: installment.amount,
-						})),
-					});
-				}
-
-				// 变更记录（§3.3）：主类型按「目标金额变化优先」归类；零变更不写日志
-				const changeType = pickAdjustChangeType(result);
-				if (changeType) {
-					await tx.planChangeLog.create({
-						data: {
-							planId,
-							organizationId: actor.organizationId,
-							actorUserId: actor.userId,
-							changeType,
-							beforeTarget: result.before.targetAmount,
-							afterTarget: result.after.targetAmount,
-							beforeAlloc: result.before.allocAmount,
-							afterAlloc: result.after.allocAmount,
-							releasedAmount: result.impact.releasedAmount,
-							beforeSnapshot: this.adjustSnapshotPayload(
-								result.before,
-								fresh.plan,
-								fresh.plan.status,
-								fresh.plan.latestPrepDate,
-							),
-							afterSnapshot: this.adjustSnapshotPayload(
-								result.after,
-								fresh.plan,
-								result.reopen ? "ACTIVE" : fresh.plan.status,
-								result.newLatestPrepDate,
-							),
-						},
-					});
-				}
-
-				await this.auditService.recordInTx(tx, {
-					organizationId: actor.organizationId,
-					actorUserId: actor.userId,
-					actorType: "USER",
-					action: "plan.adjust",
-					targetType: "plan",
-					targetId: planId,
-					result: "SUCCESS",
-					requestId: requestId ?? null,
-					detail: {
-						changeType: changeType ?? "NO_OP",
-						targetCurrency: fresh.plan.targetCurrency,
-						beforeTarget: result.before.targetAmount.toFixed(4),
-						afterTarget: result.after.targetAmount.toFixed(4),
-						beforeAlloc: result.before.allocAmount.toFixed(4),
-						afterAlloc: result.after.allocAmount.toFixed(4),
-						releasedAmount: result.impact.releasedAmount.toFixed(4),
-					},
-				});
-			});
+				}),
+			);
 		} catch (error) {
 			if (error instanceof PermissionDeniedException) {
 				await this.recordDeniedAudit(actor, deniedRole, "plan.adjust", requestId);
 			}
 			throw error;
 		}
-		return this.detailAfterWrite(actor, planId);
+	}
+
+	/**
+	 * 事务内修改/重开计划（供 adjust 与 ProposalModule.confirm 单事务原子调用）：
+	 * 当 options.skipOrgLock=true 时须传入锁内已重读的 verifiedRole。
+	 */
+	async adjustInTx(
+		tx: Prisma.TransactionClient,
+		actor: ActorContext,
+		planId: string,
+		dto: AdjustPlanDto,
+		options: PlanWriteTxOptions = {},
+	): Promise<PlanDetailDto> {
+		const requestId = options.requestId ?? null;
+		const agentRunId =
+			options.agentRunId !== undefined && options.agentRunId !== null
+				? options.agentRunId.trim()
+				: null;
+		if (agentRunId !== null && !AGENT_RUN_ID_PATTERN.test(agentRunId)) {
+			throw new PlanInvalidParamsException("agentRunId 格式非法");
+		}
+		const { change, confirmReopen } = this.parseAdjustChange(dto);
+		const expectedUpdatedAt = this.parseTimestamp(
+			dto.expectedUpdatedAt,
+			"expectedUpdatedAt",
+		);
+
+		const latestRole =
+			options.skipOrgLock && options.verifiedRole
+				? options.verifiedRole
+				: await lockOrganizationForActor(tx, actor);
+		if (!can(latestRole, "plan.adjust")) {
+			options.onDeniedRole?.(latestRole);
+			throw new PermissionDeniedException();
+		}
+
+		const preferences = await resolveOrganizationPreferences(
+			tx,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再修改计划",
+			);
+		}
+		if (!(await lockOrgPlanAccount(tx, actor, planId))) {
+			throw new PlanNotFoundException();
+		}
+		await this.lockScopedPlanRow(tx, actor, planId);
+		const current = await tx.plan.findFirst({
+			where: { id: planId, ...orgWhere(actor) },
+		});
+		if (!current) {
+			throw new PlanNotFoundException();
+		}
+		assertParentChildSameOrg(current.organizationId, actor.organizationId);
+
+		// 条件更新 = 乐观锁检查 + 行写（原子；检查与写入合并为单条语句）
+		const checkpoint = await tx.plan.updateMany({
+			where: {
+				id: planId,
+				...orgWhere(actor),
+				updatedAt: expectedUpdatedAt,
+			},
+			data: {
+				status: current.status,
+			},
+		});
+		if (checkpoint.count === 0) {
+			throw new PlanStateConflictException();
+		}
+
+		// 重算重校验：条件更新后重读全部输入（分配/账户/他计划分配均为最新已提交值）
+		const fresh = await this.loadAdjustContext(tx, actor, planId);
+		const result = this.computeAdjustPreviewOrThrow({
+			plan: this.toAdjustPlanState(fresh.plan, fresh.allocation),
+			change,
+			context: fresh.context,
+		});
+
+		// confirmReopen 组合规则（§3.4）：仅在真实触发重开时生效；ACTIVE 携带一律忽略
+		if (result.reopen) {
+			if (confirmReopen !== true) {
+				throw new PlanInvalidParamsException(
+					"已完成计划重新开启必须显式确认：confirmReopen = true",
+				);
+			}
+			if (
+				change.newAllocAmount !== undefined ||
+				change.pacePreference !== null ||
+				change.prepLeadDays !== null
+			) {
+				throw new PlanInvalidParamsException(
+					"重新开启只调整目标金额，不能同时修改分配总额、节奏或准备缓冲",
+				);
+			}
+		}
+
+		// 落库：计划主行 + 分配行（金额/目标一律以事务内重算结果为准）
+		// @org-scope-exempt: post-lock 主键更新（adjust 已持 lockScopedPlanRow 锁并经 orgWhere + updateMany 乐观锁校验）
+		await tx.plan.update({
+			where: { id: planId },
+			data: {
+				targetAmount: result.after.targetAmount,
+				pacePreference: result.after.pacePreference,
+				prepLeadDays: result.after.prepLeadDays,
+				latestPrepDate: result.newLatestPrepDate,
+				planStartDate: result.after.planStartDate,
+				status: result.reopen ? "ACTIVE" : fresh.plan.status,
+			},
+		});
+		await tx.planAllocation.update({
+			where: { planId },
+			data: { amount: result.after.allocAmount },
+		});
+
+		// 排期重建（§3.4）：全量 deleteMany + createMany；缺口为 0 → 清空（不生成排期）
+		await tx.planInstallment.deleteMany({ where: { planId } });
+		if (result.impact.newSchedule) {
+			await tx.planInstallment.createMany({
+				data: result.impact.newSchedule.map((installment) => ({
+					planId,
+					seq: installment.seq,
+					scheduledAt: installment.scheduledAt,
+					amount: installment.amount,
+				})),
+			});
+		}
+
+		// 变更记录（§3.3）：主类型按「目标金额变化优先」归类；零变更不写日志
+		const changeType = pickAdjustChangeType(result);
+		if (changeType) {
+			await tx.planChangeLog.create({
+				data: {
+					planId,
+					organizationId: actor.organizationId,
+					actorUserId: actor.userId,
+					changeType,
+					beforeTarget: result.before.targetAmount,
+					afterTarget: result.after.targetAmount,
+					beforeAlloc: result.before.allocAmount,
+					afterAlloc: result.after.allocAmount,
+					releasedAmount: result.impact.releasedAmount,
+					beforeSnapshot: this.adjustSnapshotPayload(
+						result.before,
+						fresh.plan,
+						fresh.plan.status,
+						fresh.plan.latestPrepDate,
+					),
+					afterSnapshot: this.adjustSnapshotPayload(
+						result.after,
+						fresh.plan,
+						result.reopen ? "ACTIVE" : fresh.plan.status,
+						result.newLatestPrepDate,
+					),
+				},
+			});
+		}
+
+		await this.auditService.recordInTx(tx, {
+			organizationId: actor.organizationId,
+			actorUserId: actor.userId,
+			actorType: "USER",
+			action: "plan.adjust",
+			targetType: "plan",
+			targetId: planId,
+			result: "SUCCESS",
+			requestId,
+			agentRunId,
+			detail: {
+				...(agentRunId ? { source: "agent_proposal" } : {}),
+				...(options.auditDetailExtra ?? {}),
+				changeType: changeType ?? "NO_OP",
+				targetCurrency: fresh.plan.targetCurrency,
+				beforeTarget: result.before.targetAmount.toFixed(4),
+				afterTarget: result.after.targetAmount.toFixed(4),
+				beforeAlloc: result.before.allocAmount.toFixed(4),
+				afterAlloc: result.after.allocAmount.toFixed(4),
+				releasedAmount: result.impact.releasedAmount.toFixed(4),
+			},
+		});
+
+		return this.detailAfterWrite(actor, planId, tx);
 	}
 
 	/**

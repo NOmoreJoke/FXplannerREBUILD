@@ -79,6 +79,7 @@ const currentOf = (id: string, name: string) => ({
 	onboardingCompleted: true,
 	baseCurrency: "CNY",
 	ledgerStartedAt: "2026-01-01T00:00:00.000Z",
+	memberCount: 1,
 	dataRequestLock: { active: false, type: null },
 });
 

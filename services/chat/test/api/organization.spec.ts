@@ -193,6 +193,7 @@ describe("OrganizationController（e2e）", () => {
 			.set("X-Organization-Id", orgId)
 			.expect(200);
 		expect(res.body.data.role).toBe("OWNER");
+		expect(res.body.data.memberCount).toBe(1);
 		expect(res.body.data.capabilities["organization.read"]).toBe(true);
 		expect(res.body.data.capabilities["owner.transfer"]).toBe(true);
 		expect(res.body.data.capabilities["audit.read"]).toBe(true);
@@ -351,9 +352,16 @@ describe("OrganizationController（e2e）", () => {
 		expect(auditCountAfter).toBe(auditCountBefore);
 	});
 
-	it("Operator/Viewer 调 PATCH /current → 403 PERMISSION_DENIED", async () => {
+	it("Operator/Viewer 调 PATCH /current → 403 PERMISSION_DENIED，且 memberCount 随成员增加递增", async () => {
 		const orgId = orgIds[0]!;
 		await seedMembership(orgId, operator.userId, "OPERATOR");
+		const currentAfterJoin = await request(app.getHttpServer())
+			.get("/api/organizations/current")
+			.set("Authorization", `Bearer ${owner.accessToken}`)
+			.set("X-Organization-Id", orgId)
+			.expect(200);
+		expect(currentAfterJoin.body.data.memberCount).toBeGreaterThanOrEqual(2);
+
 		const res = await request(app.getHttpServer())
 			.patch("/api/organizations/current")
 			.set("Authorization", `Bearer ${operator.accessToken}`)

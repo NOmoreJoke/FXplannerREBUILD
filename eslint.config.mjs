@@ -247,6 +247,7 @@ export default [
       'services/chat/src/organization/**/*.ts',
       'services/chat/src/account/**/*.ts',
       'services/chat/src/plan/**/*.ts',
+      'services/chat/src/proposal/**/*.ts',
       'services/chat/src/transaction/**/*.ts',
       'services/chat/src/usage/**/*.ts',
       'services/chat/src/correction/**/*.ts',
@@ -266,6 +267,35 @@ export default [
               group: ['**/src/ai', '**/src/ai/**', '**/ai', '**/ai/**'],
               message:
                 '[架构红线] 组织/业务模块禁止反向依赖 ai/；ai 只能单向消费业务模块公开 Service（技术方案 §4.1）。',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  // Goal #7 W41 架构隔离：ai/ 只消费只读预览与 ProposalService，禁止引入提案/业务控制器绕过 HTTP 守卫
+  {
+    files: ['services/chat/src/ai/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '**/proposal/*.controller',
+                '**/proposal/*.controller.ts',
+                '**/plan/*.controller',
+                '**/plan/*.controller.ts',
+                '**/transaction/*.controller',
+                '**/transaction/*.controller.ts',
+                '**/usage/*.controller',
+                '**/usage/*.controller.ts',
+                '**/correction/*.controller',
+                '**/correction/*.controller.ts',
+              ],
+              message:
+                '[架构红线] ai/ 禁止直接引入提案或业务控制器（只能通过只读预览与 ProposalService 创建 PENDING 提案）。',
             },
           ],
         },

@@ -139,6 +139,7 @@ function mockCurrentOrganization(
 		onboardingCompleted: true,
 		baseCurrency: "CNY",
 		ledgerStartedAt: "2026-01-01T00:00:00.000Z",
+		memberCount: 1,
 		dataRequestLock: { active: false, type: null },
 		...overrides,
 	}));
@@ -514,6 +515,7 @@ describe("useReminderGate（顶栏铃铛：路由豁免 + 账本查询闸门）"
 			onboardingCompleted: true,
 			baseCurrency: "CNY",
 			ledgerStartedAt: "2026-01-01T00:00:00.000Z",
+			memberCount: 1,
 			dataRequestLock: { active: false, type: null },
 		});
 		await waitFor(() => expect(result.current.gate).toBe("ready"));

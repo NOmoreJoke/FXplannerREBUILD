@@ -470,4 +470,35 @@ describe("check-org-scope static guard", () => {
 			},
 		);
 	});
+
+	test("negative #13 (W41): blocks un-scoped agentProposal / ledgerRevision queries and raw SQL in proposal module", () => {
+		withTempWorkspace(
+			{
+				"services/chat/src/proposal/bad-proposal.service.ts": `
+					export async function badProposal(prisma: any, id: string, createdById: string) {
+						await prisma.agentProposal.findUnique({ where: { id } });
+						await prisma.agentProposal.findMany({ where: { createdById } });
+						await prisma.ledgerRevision.findMany({ where: { currencyCode: "USD" } });
+						await prisma.$queryRaw\`SELECT id FROM agent_proposals WHERE id = \${id}\`;
+					}
+				`,
+			},
+			(rootDir) => {
+				const result = scanOrgScope({ rootDir });
+				expect(result.violations).toHaveLength(4);
+				expect(result.violations.map((v) => v.rule)).toEqual([
+					"RULE_A_BARE_ID",
+					"RULE_B_USER_ONLY_OR_COMPAT",
+					"RULE_B_USER_ONLY_OR_COMPAT",
+					"RULE_C_RAW_SQL_NO_ORG",
+				]);
+
+				const cliRes = spawnSync("bun", ["run", SCRIPT_PATH, "--cwd", rootDir], {
+					cwd: REPO_ROOT,
+					encoding: "utf8",
+				});
+				expect(cliRes.status).toBe(1);
+			},
+		);
+	});
 });

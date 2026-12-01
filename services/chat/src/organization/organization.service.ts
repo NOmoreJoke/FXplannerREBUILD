@@ -138,20 +138,26 @@ export class OrganizationService {
 		onboardingCompleted: boolean;
 		baseCurrency: string | null;
 		ledgerStartedAt: string | null;
+		memberCount: number;
 		dataRequestLock: { active: boolean; type: string | null };
 	}> {
-		const organization = await this.prisma.organization.findUnique({
-			where: { id: actor.organizationId },
-			select: { id: true, name: true },
-		});
+		const [organization, preferences, memberCount] = await Promise.all([
+			this.prisma.organization.findUnique({
+				where: { id: actor.organizationId },
+				select: { id: true, name: true },
+			}),
+			// 建账态与本位币以组织偏好为准（评审 I-08：新建组织不回落创建者的个人设置）
+			resolveOrganizationPreferences(
+				this.prisma,
+				actor.organizationId,
+			),
+			this.prisma.membership.count({
+				where: { organizationId: actor.organizationId, status: "ACTIVE" },
+			}),
+		]);
 		if (!organization) {
 			throw new OrganizationNotFoundException();
 		}
-		// 建账态与本位币以组织偏好为准（评审 I-08：新建组织不回落创建者的个人设置）
-		const preferences = await resolveOrganizationPreferences(
-			this.prisma,
-			actor.organizationId,
-		);
 		// 组织锁（只读摘要；技术方案 §9 / data-request-rules）：
 		// 仅 CLEAR / DELETION 锁定组织账本（EXPORT 不锁写），进行中状态含 FAILED
 		// （失败保锁态，ACTIVE_STATUSES 单一真源）——评审 I-14
@@ -179,6 +185,7 @@ export class OrganizationService {
 			baseCurrency: preferences?.baseCurrency ?? null,
 			ledgerStartedAt:
 				preferences?.ledgerStartedAt?.toISOString() ?? null,
+			memberCount,
 			dataRequestLock: {
 				active: Boolean(activeLock),
 				type: activeLock?.type ?? null,
