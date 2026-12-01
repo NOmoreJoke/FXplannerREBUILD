@@ -297,7 +297,11 @@ export class ProposalStaleDataDto {
 	})
 	diff!: ProposalPreviewDiffItemDto[];
 
-	@ApiProperty({ description: "刷新后的最新试算预览快照", type: Object })
+	@ApiProperty({
+		description: "刷新后的最新试算预览快照",
+		type: "object",
+		additionalProperties: true,
+	})
 	refreshedPreview!: Record<string, unknown>;
 
 	@ApiProperty({
@@ -309,8 +313,11 @@ export class ProposalStaleDataDto {
 }
 
 export class ProposalStaleErrorDto extends ProposalErrorDto {
-	@ApiProperty({ description: "409 PROPOSAL_STALE 漂移详情", type: ProposalStaleDataDto })
-	data!: ProposalStaleDataDto;
+	@ApiPropertyOptional({
+		description: "409 PROPOSAL_STALE 漂移详情（PROPOSAL_INVALID_TRANSITION 无此字段）",
+		type: ProposalStaleDataDto,
+	})
+	data?: ProposalStaleDataDto;
 }
 
 export class ProposalLimitDataDto {
@@ -322,6 +329,10 @@ export class ProposalLimitDataDto {
 }
 
 export class ProposalLimitErrorDto extends ProposalErrorDto {
-	@ApiProperty({ description: "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情", type: ProposalLimitDataDto })
-	data!: ProposalLimitDataDto;
+	@ApiPropertyOptional({
+		description:
+			"409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情（PROPOSAL_INVALID_TRANSITION 无此字段）",
+		type: ProposalLimitDataDto,
+	})
+	data?: ProposalLimitDataDto;
 }

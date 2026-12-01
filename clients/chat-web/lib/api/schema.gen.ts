@@ -4666,7 +4666,9 @@ export interface components {
             /** @description 新旧预览差异列表 */
             diff: components["schemas"]["ProposalPreviewDiffItemDto"][];
             /** @description 刷新后的最新试算预览快照 */
-            refreshedPreview: Record<string, never>;
+            refreshedPreview: {
+                [key: string]: unknown;
+            };
             /** @description 刷新后的账本基准修订号 { [currencyCode]: revisionString } */
             baseRevisions: {
                 [key: string]: string;
@@ -4677,8 +4679,8 @@ export interface components {
             code: string;
             /** @description 错误描述 */
             message: string;
-            /** @description 409 PROPOSAL_STALE 漂移详情 */
-            data: components["schemas"]["ProposalStaleDataDto"];
+            /** @description 409 PROPOSAL_STALE 漂移详情（PROPOSAL_INVALID_TRANSITION 无此字段） */
+            data?: components["schemas"]["ProposalStaleDataDto"];
         };
         ProposalLimitDataDto: {
             /** @description 活跃预演单上限（默认 20） */
@@ -4691,8 +4693,8 @@ export interface components {
             code: string;
             /** @description 错误描述 */
             message: string;
-            /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情 */
-            data: components["schemas"]["ProposalLimitDataDto"];
+            /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情（PROPOSAL_INVALID_TRANSITION 无此字段） */
+            data?: components["schemas"]["ProposalLimitDataDto"];
         };
         ListConversationsQueryDto: {
             /**

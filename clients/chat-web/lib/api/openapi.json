@@ -10261,7 +10261,8 @@
           },
           "refreshedPreview": {
             "type": "object",
-            "description": "刷新后的最新试算预览快照"
+            "description": "刷新后的最新试算预览快照",
+            "additionalProperties": true
           },
           "baseRevisions": {
             "type": "object",
@@ -10290,7 +10291,7 @@
             "description": "错误描述"
           },
           "data": {
-            "description": "409 PROPOSAL_STALE 漂移详情",
+            "description": "409 PROPOSAL_STALE 漂移详情（PROPOSAL_INVALID_TRANSITION 无此字段）",
             "allOf": [
               {
                 "$ref": "#/components/schemas/ProposalStaleDataDto"
@@ -10300,8 +10301,7 @@
         },
         "required": [
           "code",
-          "message",
-          "data"
+          "message"
         ]
       },
       "ProposalLimitDataDto": {
@@ -10333,7 +10333,7 @@
             "description": "错误描述"
           },
           "data": {
-            "description": "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情",
+            "description": "409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情（PROPOSAL_INVALID_TRANSITION 无此字段）",
             "allOf": [
               {
                 "$ref": "#/components/schemas/ProposalLimitDataDto"
@@ -10343,8 +10343,7 @@
         },
         "required": [
           "code",
-          "message",
-          "data"
+          "message"
         ]
       },
       "ListConversationsQueryDto": {

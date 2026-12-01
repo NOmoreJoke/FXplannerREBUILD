@@ -888,12 +888,194 @@ describe("ProposalModule API (/api/organizations/current/proposals)", () => {
 			response: { code: "PROPOSAL_INVALID_PARAMS" },
 		});
 
-		// 非法输入校验 400 + EXPIRED 单在 20 条满上限时 recompute 409
+		// R-1（直接 PENDING → 外部改计划 → 不经 confirm 直接 recompute → confirm 200；验证真回归路径）
+		const directPendingPlanRes = await request(app.getHttpServer())
+			.post("/api/plans")
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({
+				name: "R-1 直接重算回归计划",
+				targetCurrency: "JPY",
+				targetAmount: "100000",
+				expectUseDate: PLAN_EXPECT_USE_DATE,
+				prepLeadDays: 3,
+				pacePreference: "balanced",
+				startDate: PLAN_START_DATE,
+				allocatedAmount: "0",
+			})
+			.expect(201);
+		const directPlanId = directPendingPlanRes.body.data.id as string;
+		const directDetailBefore = await request(app.getHttpServer())
+			.get(`/api/plans/${directPlanId}`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
+
+		const directPendingProp = await proposalService.createPendingFromAgent(
+			ownerActorA,
+			{
+				kind: "PLAN_ADJUST",
+				inputPayload: {
+					planId: directPlanId,
+					newTargetAmount: "160000",
+				},
+			},
+		);
+		const patchedDirectPlan = await request(app.getHttpServer())
+			.patch(`/api/plans/${directPlanId}`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({
+				expectedUpdatedAt: directDetailBefore.body.data.updatedAt,
+				newTargetAmount: "130000",
+			})
+			.expect(200);
+		const latestDirectUpdatedAt = patchedDirectPlan.body.data.updatedAt as string;
+
+		const directRecompRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${directPendingProp.id}/recompute`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
+		expect(directRecompRes.body.data.proposal.status).toBe("PENDING");
+		expect(directRecompRes.body.data.replacedProposalId).toBeNull();
+		expect(directRecompRes.body.data.proposal.inputPayload.expectedUpdatedAt).toBe(
+			latestDirectUpdatedAt,
+		);
+
+		const directConfirmRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${directPendingProp.id}/confirm`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({})
+			.expect(200);
+		expect(directConfirmRes.body.data.committedPlanDetail.targetAmount).toBe(
+			"160000.0000",
+		);
+
+		// R-1b（EXPIRED PLAN_ADJUST → 外部改计划 → recompute clone → 新单刷新 expectedUpdatedAt → confirm 200）
+		const expAdjustProp = await proposalService.createPendingFromAgent(
+			ownerActorA,
+			{
+				kind: "PLAN_ADJUST",
+				inputPayload: {
+					planId: directPlanId,
+					newTargetAmount: "180000",
+				},
+			},
+		);
+		await prisma.agentProposal.updateMany({
+			where: { id: expAdjustProp.id, organizationId: ledgerA.orgId },
+			data: { status: "EXPIRED", resolvedAt: new Date() },
+		});
+		const patchedAfterExpire = await request(app.getHttpServer())
+			.patch(`/api/plans/${directPlanId}`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({
+				expectedUpdatedAt: directConfirmRes.body.data.committedPlanDetail.updatedAt,
+				newTargetAmount: "170000",
+			})
+			.expect(200);
+		const latestExpUpdatedAt = patchedAfterExpire.body.data.updatedAt as string;
+
+		const expRecompClone = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${expAdjustProp.id}/recompute`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
+		expect(expRecompClone.body.data.replacedProposalId).toBe(expAdjustProp.id);
+		expect(expRecompClone.body.data.proposal.inputPayload.expectedUpdatedAt).toBe(
+			latestExpUpdatedAt,
+		);
+		const expCloneId = expRecompClone.body.data.proposal.id as string;
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${expCloneId}/confirm`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.send({})
+			.expect(200);
+
+		const recomputeAudit = await prisma.auditLog.findFirst({
+			where: {
+				organizationId: ledgerA.orgId,
+				action: "proposal.recompute",
+				targetId: expCloneId,
+				result: "SUCCESS",
+			},
+		});
+		expect(recomputeAudit).not.toBeNull();
+
+		// 终态拦截（DISMISSED 单调用 /preview → 409）
 		await request(app.getHttpServer())
 			.post(`/api/organizations/current/proposals/${dismissProp.id}/preview`)
 			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
-			.send({ inputPayload: { targetAmount: "not-a-number" } })
-			.expect(409); // DISMISSED 已终态拦截
+			.send({ inputPayload: { targetCurrency: "JPY" } })
+			.expect(409);
+
+		// R-1 非法输入参数校验矩阵（createPendingFromAgent 与 /preview 双入口均为 400 PROPOSAL_INVALID_PARAMS）
+		const activeForValidation = await proposalService.createPendingFromAgent(
+			ownerActorA,
+			{
+				kind: "PLAN_CREATE",
+				inputPayload: {
+					targetCurrency: "JPY",
+					targetAmount: "100000",
+					expectUseDate: PLAN_EXPECT_USE_DATE,
+					prepLeadDays: 3,
+					pacePreference: "balanced",
+					startDate: PLAN_START_DATE,
+					allocatedAmount: "0",
+				},
+			},
+		);
+		const baseValidCreate = {
+			targetCurrency: "JPY",
+			targetAmount: "100000",
+			expectUseDate: PLAN_EXPECT_USE_DATE,
+			prepLeadDays: 3,
+			pacePreference: "balanced",
+			startDate: PLAN_START_DATE,
+			allocatedAmount: "0",
+		};
+		const invalidCases: Array<{
+			payload: Record<string, unknown>;
+			expectedCode: "PROPOSAL_INVALID_PARAMS" | "INVALID_PLAN_PARAMS";
+		}> = [
+			{
+				payload: { ...baseValidCreate, allocatedAmount: "-1" },
+				expectedCode: "INVALID_PLAN_PARAMS",
+			},
+			{
+				payload: { ...baseValidCreate, prepLeadDays: 999 },
+				expectedCode: "INVALID_PLAN_PARAMS",
+			},
+			{
+				payload: { ...baseValidCreate, expectUseDate: "20xx-13-45" },
+				expectedCode: "PROPOSAL_INVALID_PARAMS",
+			},
+			{
+				payload: { ...baseValidCreate, pacePreference: "turbo" },
+				expectedCode: "INVALID_PLAN_PARAMS",
+			},
+			{
+				payload: { ...baseValidCreate, targetAmount: "not-a-number" },
+				expectedCode: "INVALID_PLAN_PARAMS",
+			},
+		];
+		for (const { payload: badPayload, expectedCode } of invalidCases) {
+			await expect(
+				proposalService.createPendingFromAgent(ownerActorA, {
+					kind: "PLAN_CREATE",
+					inputPayload: badPayload,
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				response: { code: expectedCode },
+			});
+			const previewBad = await request(app.getHttpServer())
+				.post(`/api/organizations/current/proposals/${activeForValidation.id}/preview`)
+				.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+				.send({ inputPayload: badPayload })
+				.expect(400);
+			expect(previewBad.body.code).toBe(expectedCode);
+		}
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${activeForValidation.id}/dismiss`)
+			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
+			.expect(200);
 
 		const expAtLimit = await proposalService.createPendingFromAgent(
 			ownerActorA,

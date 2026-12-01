@@ -305,9 +305,9 @@ export default [
         'error',
         {
           selector:
-            "CallExpression[callee.property.name=/^(create|createInTx|adjust|adjustInTx|complete|cancel)$/][callee.object.property.name=/^(planService|transactionService|usageService|correctionService)$/], CallExpression[callee.property.name=/^(create|createInTx|adjust|adjustInTx|complete|cancel)$/][callee.object.name=/^(planService|transactionService|usageService|correctionService)$/]",
+            "CallExpression[callee.property.name=/^(create|createInTx|adjust|adjustInTx|complete|cancel)$/][callee.object.property.name=/^(planService|transactionService|usageService|correctionService)$/], CallExpression[callee.property.name=/^(create|createInTx|adjust|adjustInTx|complete|cancel)$/][callee.object.name=/^(planService|transactionService|usageService|correctionService)$/], CallExpression[callee.property.name=/^(confirm|dismiss|batchDismiss|recompute|previewEdit)$/][callee.object.property.name='proposalService'], CallExpression[callee.property.name=/^(confirm|dismiss|batchDismiss|recompute|previewEdit)$/][callee.object.name='proposalService']",
           message:
-            '[架构红线] ai/ 禁止绕过人类确认直接调用业务写账本方法（create/createInTx/adjust/adjustInTx/complete/cancel），必须经 ProposalService 生成待确认提案。',
+            '[架构红线] ai/ 禁止绕过人类确认直接调用业务写账本方法或人类审批方法（confirm/dismiss/recompute/previewEdit），必须经 ProposalService 生成待确认提案。',
         },
       ],
     },
