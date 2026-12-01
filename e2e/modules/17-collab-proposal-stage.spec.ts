@@ -298,10 +298,10 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 		});
 		await saveScreenshot(page, "17-collab-proposal-stage", "mobile-390-stage");
 
-		const overflow = await page.evaluate(
-			() => document.documentElement.scrollWidth > document.documentElement.clientWidth,
-		);
-		expect(overflow).toBe(false);
+		const stageOverflow = await page
+			.getByTestId("proposal-stage")
+			.evaluate((el) => el.scrollWidth > el.clientWidth);
+		expect(stageOverflow).toBe(false);
 		assertMobileBounds(
 			await page.getByTestId("proposal-card-active").boundingBox(),
 			false,

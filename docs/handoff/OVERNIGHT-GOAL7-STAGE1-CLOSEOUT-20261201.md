@@ -66,7 +66,7 @@ rm -rf e2e/test-results
 
 ## 四、后续 Stage 2 可选体验打磨项（非阻断遗留记录）
 
-来自 W43 `zcode (GLM-5.4)` 终审时的 5 条轻量建议（已记入规划池，不阻断 Stage 1 上线）：
+来自 W43（5 条）与 W44 第 2 轮复审（1 条）的 6 条轻量建议（已记入规划池，不阻断 Stage 1 上线）：
 1. `useTrackLedgerPath` 在 `OrganizationScopeBoundary` 重挂载时将 `lastLedgerPath` 与 `orgId` 绑定存储，杜绝切组织后记住旧组织详情路径。
 2. `ProposalCard` 在 `409 PROPOSAL_STALE` 捕获分支顺手调用 `resetPreview()`，避免带有未保存编辑的 STALE 卡片在一轮 refetch 期间短暂保留旧编辑快照；STALE 下若携带未提交编辑点「重新试算」后主动触发一次编辑态预览刷新。
 3. `CollabWorkspace` 将 `lastSentPrompt` 按 `conversationId` 分桶（避免切会话误重发前一条文案）。
