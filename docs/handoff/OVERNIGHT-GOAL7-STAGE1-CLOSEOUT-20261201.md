@@ -15,7 +15,7 @@
 | 切片 | 内容概要 | PR / 合并提交 | `zcode (GLM-5.4)` 审查与 CI |
 | :--- | :--- | :--- | :--- |
 | **W40** | `ledger_revisions`（6+1 表触发器）、`agent_proposals` 8 态表、`ai_messages.resolved_slots` 冻结列与 LEGACY 回填迁移 | PR #20 / `585e85c` | 已审查通过，CI 全绿合入 `dev` |
-| **Stage 0c** | 合规词库右边界守卫、AST 注释剥离防洗白、`--paths` 失步与 `compliance-allow` 具名审计 | PR #21 / `455e85c` | 已审查通过，CI 全绿合入 `dev` |
+| **Stage 0c** | 合规词库右边界守卫、AST 注释剥离防洗白、`--paths` 失步与 `compliance-allow` 具名审计 | PR #21 / `455e286` | 已审查通过，CI 全绿合入 `dev` |
 | **W41** | `ProposalModule` 生命周期（`PLAN_CREATE`/`PLAN_ADJUST` 试算、24h/5min 过期惰性收敛、409 `PROPOSAL_STALE` diff 对照、20 条上限与批量收起、单事务入账 + 双审计、`PlanService.createInTx/adjustInTx`） | PR #22 / `0d14206` | 3 轮迭代后 `# APPROVED_NO_CHANGES`，CI 全绿 |
 | **W42** | `services/chat/src/ai/agents/` 知禾 LangGraph 多子图编排（5 层上下文 12k 预算 / D-A3 槽位冻结、确定性 0 跳路由、前置双锁与高危治理硬墙、同源合规与裸数字防幻觉引擎、7 模板降级、`propose_plan_create/adjust`、SSE 扩展帧与 `[S1-E2E]`） | PR #23 / `920c974` | 3 轮迭代后 `# APPROVED_NO_CHANGES`，CI 全绿 |
 | **W43** | 锁定 Steer/Concept **A1 + B1** 双模存折协作台（顶栏 `账本 \| 知禾协作` + Jade 角标 / `20 已满`、条件队列栏、手账预演单、250ms 防抖 `useDebouncedProposalPreview`、11 态检视台、开放重定向 URL 加固与全态单测） | PR #24 / `0b03757` | 2 轮迭代后 `# APPROVED_NO_CHANGES`，CI 全绿 |
@@ -38,16 +38,27 @@
 
 ## 三、待人工启动服务执行的 L3 E2E 验证命令
 
-按《AGENTS.md》约定「AI 禁止启动服务」，请在人工确认数据库就绪并启动前后端服务（含 `AI_E2E_FAKE_MODEL=true` 假流式开关）后执行以下命令：
+按《AGENTS.md》约定「AI 禁止启动服务」，请在人工确认数据库就绪后选择以下任一方式运行 L3 E2E：
 
 ```bash
-# 1. 运行 AI 与双模协作台 E2E（覆盖旧版兼容 14 / 组织 Agent 16 / Stage 1 双视口闭环 17）
+# 方式 A（推荐）：使用仓库自带 E2E 引导脚本（自动导出全部必需环境变量并拉起前后端服务）
+bash e2e/scripts/run-e2e-tests.sh --grep "Stage 1 知禾双模协作台"
+# 或跑全量 E2E：
+bash e2e/scripts/run-e2e-tests.sh
+
+# 方式 B：在启动后端的 shell 中手动导出与 run-e2e-tests.sh 对齐的环境变量后启动 `bun run dev`
+export OTP_EMAIL_MOCK=true RATE_SOURCE=frankfurter \
+  AI_E2E_FAKE_STREAM=true AI_PROVIDER_AIGYSD_API_KEY=e2e-dummy AI_E2E_FAKE_INTERVAL_MS=80 \
+  AI_SEND_THROTTLE_LIMIT=200 AUTH_THROTTLE_LIMIT=200 AUTH_OTP_THROTTLE_LIMIT=200 \
+  OTP_IP_MAX_REQUESTS=200 THROTTLE_GLOBAL_LIMIT=500
+
+# 在服务就绪后另开终端运行 AI 与双模协作台 E2E（14 / 16 / 17）
 bun run test:e2e -- \
   e2e/modules/14-ai-chat.spec.ts \
   e2e/modules/16-agent-organization.spec.ts \
   e2e/modules/17-collab-proposal-stage.spec.ts
 
-# 2. 清理本地 E2E 产物（勿提交 git）
+# 运行完毕后清理本地产物（勿提交 git）
 rm -rf e2e/test-results
 ```
 

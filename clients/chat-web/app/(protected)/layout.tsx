@@ -118,8 +118,60 @@ export default function ProtectedLayout({
 	const initial = (user.name || user.email || "?").charAt(0).toUpperCase();
 
 	return (
-		<div className="flex min-h-screen bg-background">
-			<aside className="flex w-60 shrink-0 flex-col border-r border-border">
+		<div className="flex min-h-screen flex-col bg-background md:flex-row">
+			{/* 移动端（< 768px）顶栏精简导航条：保留全部路由可达且避免 240px 侧栏挤压 390px 视口 */}
+			<div className="flex flex-col border-b border-border bg-background px-4 py-2 md:hidden">
+				<div className="flex items-center justify-between gap-2">
+					<Link
+						href="/home"
+						aria-label="回到首页"
+						className="flex items-center gap-2"
+					>
+						<div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand text-[11px] font-bold text-white">
+							FX
+						</div>
+						<span className="font-display text-base font-semibold text-foreground">
+							FXPlanner
+						</span>
+					</Link>
+					<button
+						type="button"
+						onClick={logout}
+						aria-label="退出登录"
+						className="rounded-md p-1.5 text-ink-500 hover:bg-muted hover:text-foreground"
+					>
+						<LogOut className="size-4" />
+					</button>
+				</div>
+				<nav
+					aria-label="移动端主导航"
+					className="mt-2 flex items-center gap-1 overflow-x-auto pb-1"
+				>
+					{NAV_ITEMS.map((item) => {
+						const active =
+							item.href === "/home"
+								? pathname === "/home"
+								: pathname.startsWith(item.href);
+						return (
+							<Link
+								key={item.href}
+								href={item.href}
+								aria-current={active ? "page" : undefined}
+								className={cn(
+									"inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors",
+									active
+										? "bg-ink-900 font-medium text-white"
+										: "bg-neutral-note text-ink-600",
+								)}
+							>
+								<span>{item.label}</span>
+							</Link>
+						);
+					})}
+				</nav>
+			</div>
+
+			<aside className="hidden w-60 shrink-0 flex-col border-r border-border md:flex">
 				{/* Logo（可点击回首页） */}
 				<Link
 					href="/home"

@@ -85,6 +85,7 @@ Bun + Turbo + Next.js + NestJS + Prisma + Playwright + Vitest
 │  └─ test/
 │     ├─ api/                       # 接口测试
 │     ├─ integration/               # 集成测试
+│     │  └─ fixtures/               # 评测集夹具（zhihe-eval-cases.json）
 │     ├─ helpers/                   # 共享测试工具
 │     └─ prisma.spec.ts             # 基础设施测试
 │

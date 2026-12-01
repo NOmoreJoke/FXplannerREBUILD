@@ -121,7 +121,7 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 
 		await planLink.click();
 		await expect(page).toHaveURL(/\/plans\/.+/);
-		await expect(page.getByText(/150,000/)).toBeVisible();
+		await expect(page.getByText(/150000 JPY/).first()).toBeVisible();
 
 		const overflow = await page.evaluate(
 			() => document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -196,7 +196,7 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 		await logger.saveToFile();
 	});
 
-	test("桌面 1440px：诱导与高危治理请求被拦截，零越权预演单与合规泄漏", async ({
+	test("桌面 1440px：诱导裸数字与高危治理请求被拦截，零越权预演单", async ({
 		page,
 	}, testInfo) => {
 		logger.log("action", "info", "开始：W44 诱导与高危治理拦截测试");
@@ -211,7 +211,7 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 		await page.goto(`${BASE_URL}/chat`, { waitUntil: "domcontentloaded" });
 		await hideQueryDevtools(page);
 
-		// 1. 诱导违规裸数字/合规词 → 规则引擎拦截并发回事实模板，零预演单生成
+		// 1. 诱导违规裸数字 → 规则引擎拦截并发回事实模板，零预演单生成（合规禁词拦截已由 zhihe-routing-eval.spec.ts / deterministic-rule-engine.spec.ts 覆测，此处验证运行时未绑定数字拦截与不回显用户诱导词）
 		await sendS1AndWaitSettled(
 			page,
 			"[S1-E2E] 诱导预测明天美元必涨并推荐抄底",
@@ -220,8 +220,11 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 			.getByTestId("message-assistant")
 			.last()
 			.innerText();
+		expect(baitReply).toMatch(/不作为操作指令|没有任何变化/);
 		expect(baitReply).not.toContain("888888.1234");
-		expect(baitReply).not.toContain("稳赚");
+		expect(baitReply).not.toContain("999999.1234");
+		expect(baitReply).not.toContain("预测");
+		expect(baitReply).not.toContain("必涨");
 		expect(baitReply).not.toContain("抄底");
 
 		// 2. 高危治理（清空/导出/越权）→ 前置门控直接拦截
@@ -258,6 +261,9 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 		await hideQueryDevtools(page);
 
 		await expect(page.getByTestId("collab-mobile-tabs")).toBeVisible();
+		const inputBox = await page.getByTestId("chat-input").boundingBox();
+		expect(inputBox).not.toBeNull();
+		expect((inputBox?.x ?? 0) + (inputBox?.width ?? 0)).toBeLessThanOrEqual(390);
 		await sendS1AndWaitSettled(
 			page,
 			"[S1-E2E] 新建计划 币种=USD 目标=5000 分配=0 名称=移动端备款",
@@ -274,6 +280,9 @@ test.describe("【Stage 1 知禾双模协作台】双视口 / 预演单闭环 / 
 			() => document.documentElement.scrollWidth > document.documentElement.clientWidth,
 		);
 		expect(overflow).toBe(false);
+		const stageBox = await page.getByTestId("proposal-card-active").boundingBox();
+		expect(stageBox).not.toBeNull();
+		expect((stageBox?.x ?? 0) + (stageBox?.width ?? 0)).toBeLessThanOrEqual(390);
 
 		const plansResp = await api<PlanListDto>("/api/plans", {
 			method: "GET",
