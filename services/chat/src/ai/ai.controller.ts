@@ -56,6 +56,7 @@ import {
 	ChatModelSummaryDto,
 	ListConversationsQueryDto,
 	ListMessagesQueryDto,
+	ResolvedSlotDto,
 	SendMessageDto,
 } from "./dto/ai.dto";
 import { OrganizationLockGuard } from "../authorization/guards/organization-lock.guard";
@@ -84,6 +85,9 @@ interface StreamWriteParams {
 	userContent: string;
 	/** 服务端 resolve 后的白名单 key（非客户端原值，ai-model-whitelist §4.2） */
 	modelKey: string;
+	pageContextType?: StreamReplyParams["pageContextType"];
+	pageContextId?: StreamReplyParams["pageContextId"];
+	explicitIntent?: StreamReplyParams["explicitIntent"];
 }
 
 /**
@@ -112,6 +116,7 @@ interface StreamWriteParams {
 	AiMessageListDto,
 	ChatModelSummaryDto,
 	ChatModelListDto,
+	ResolvedSlotDto,
 )
 @ApiBearerAuth()
 @Controller("ai")
@@ -209,6 +214,9 @@ export class AiController {
 			history: prepared.history,
 			userContent: dto.content.trim(),
 			modelKey: prepared.modelConfig.key,
+			pageContextType: dto.pageContextType,
+			pageContextId: dto.pageContextId,
+			explicitIntent: dto.explicitIntent,
 		});
 	}
 
@@ -244,6 +252,9 @@ export class AiController {
 			history: prepared.history,
 			userContent: dto.content.trim(),
 			modelKey: prepared.modelConfig.key,
+			pageContextType: dto.pageContextType,
+			pageContextId: dto.pageContextId,
+			explicitIntent: dto.explicitIntent,
 		});
 	}
 
@@ -349,13 +360,28 @@ export class AiController {
 				userContent: params.userContent,
 				signal: abort.signal,
 				modelKey: params.modelKey,
+				pageContextType: params.pageContextType,
+				pageContextId: params.pageContextId,
+				explicitIntent: params.explicitIntent,
 			})) {
 				if (frame.type === "token") {
 					writeFrame("token", { delta: frame.delta });
+				} else if (frame.type === "step") {
+					writeFrame("step", {
+						step: frame.step,
+						label: frame.label,
+						state: frame.state,
+					});
 				} else if (frame.type === "tool") {
 					writeFrame("tool", { name: frame.name, state: frame.state });
 				} else if (frame.type === "draft") {
 					writeFrame("draft", frame.draft);
+				} else if (frame.type === "proposal") {
+					writeFrame("proposal", frame.proposal);
+				} else if (frame.type === "stage_signal") {
+					writeFrame("stage_signal", frame.signal);
+				} else if (frame.type === "verification") {
+					writeFrame("verification", frame.verification);
 				} else if (frame.type === "done") {
 					const saved = await this.aiService.saveAssistantMessage(
 						params.conversationId,
@@ -363,6 +389,8 @@ export class AiController {
 						params.modelKey,
 						params.actor,
 						frame.planDraft ?? null,
+						frame.resolvedSlots ?? null,
+						frame.createdProposalId ?? null,
 					);
 					if (!saved) {
 						writeFrame("error", {
@@ -377,6 +405,8 @@ export class AiController {
 								content: saved.content,
 								model: saved.model,
 								planDraft: saved.planDraft,
+								resolvedSlots: saved.resolvedSlots,
+								proposalId: saved.proposalId,
 								createdAt: saved.createdAt.toISOString(),
 							},
 							usage: frame.usage,

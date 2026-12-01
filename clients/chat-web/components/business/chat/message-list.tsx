@@ -11,6 +11,8 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
 	get_plan_cost_summary: "正在查询计划成本摘要…",
 	list_upcoming_actions: "正在查询近期到期事项…",
 	draft_fx_plan: "正在生成换汇计划草稿…",
+	propose_plan_create: "正在起草新建换汇预演单…",
+	propose_plan_adjust: "正在起草调整换汇预演单…",
 };
 
 interface MessageListProps {

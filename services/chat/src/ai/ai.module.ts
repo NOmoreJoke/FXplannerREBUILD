@@ -2,6 +2,7 @@ import { Logger, Module } from "@nestjs/common";
 import { AccountModule } from "../account/account.module";
 import { AuthorizationModule } from "../authorization/authorization.module";
 import { PlanModule } from "../plan/plan.module";
+import { ProposalModule } from "../proposal/proposal.module";
 import { RateModule } from "../rate/rate.module";
 import { ReminderModule } from "../reminder/reminder.module";
 import { ReportModule } from "../report/report.module";
@@ -27,6 +28,7 @@ import { AI_LLM_FACTORY, createLlmFactory } from "./llm/llm-factory";
 		AuthorizationModule,
 		AccountModule,
 		PlanModule,
+		ProposalModule,
 		ReportModule,
 		ReminderModule,
 	],

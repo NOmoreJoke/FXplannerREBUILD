@@ -1,7 +1,8 @@
-import { Inject, Injectable, Logger, BadRequestException } from "@nestjs/common";
+import { Inject, Injectable, Logger, BadRequestException, Optional } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { Prisma } from "@prisma/client";
 import type { ReadScope } from "../authorization/organization-scope";
+import { ProposalService } from "../proposal/proposal.service";
 import { ConcurrencySemaphore } from "./ai-concurrency-semaphore";
 import {
 	AiBusyException,
@@ -18,6 +19,7 @@ import {
 	resolveDefaultChatModelKey,
 	type ResolvedChatModelConfig,
 } from "./ai-models.config";
+import type { ResolvedSlot } from "./agents/zhihe.state";
 import type { AiHistoryMessage } from "./ai-agent.service";
 import type { AiPlanDraftDto } from "./dto/ai.dto";
 import { AI_RUNTIME_CONFIG, type AiRuntimeConfig } from "./llm/ai-runtime-config";
@@ -66,6 +68,9 @@ export class AiService {
 		@Inject(PrismaService) private readonly prisma: PrismaService,
 		@Inject(ConcurrencySemaphore) private readonly semaphore: ConcurrencySemaphore,
 		@Inject(AI_RUNTIME_CONFIG) private readonly config: AiRuntimeConfig,
+		@Optional()
+		@Inject(ProposalService)
+		private readonly proposalService?: ProposalService,
 	) {}
 
 	/** limit 边界野蛮校验：ValidationPipe 在 esbuild 转译的测试环境不生效（无参数类型
@@ -158,6 +163,13 @@ export class AiService {
 			where: { conversationId },
 			orderBy: { createdAt: "asc" },
 			take: effective,
+			include: {
+				agentProposals: {
+					select: { id: true },
+					orderBy: { createdAt: "desc" },
+					take: 1,
+				},
+			},
 		});
 		return {
 			items: rows.map((row) => ({
@@ -167,6 +179,10 @@ export class AiService {
 				model: row.model,
 				planDraft:
 					(row.planDraft as AiPlanDraftDto | null | undefined) ?? null,
+				resolvedSlots:
+					(row.resolvedSlots as Record<string, ResolvedSlot> | null | undefined) ??
+					null,
+				proposalId: row.agentProposals[0]?.id ?? null,
 				createdAt: row.createdAt.toISOString(),
 			})),
 		};
@@ -335,12 +351,16 @@ export class AiService {
 		model: string,
 		scope: ReadScope,
 		planDraft: AiPlanDraftDto | null = null,
+		resolvedSlots: Record<string, ResolvedSlot> | null = null,
+		createdProposalId: string | null = null,
 	): Promise<{
 		id: string;
 		role: string;
 		content: string;
 		model: string | null;
 		planDraft: AiPlanDraftDto | null;
+		resolvedSlots: Record<string, ResolvedSlot> | null;
+		proposalId: string | null;
 		createdAt: Date;
 	} | null> {
 		try {
@@ -358,6 +378,8 @@ export class AiService {
 					);
 					return null;
 				}
+				const hasSlots =
+					resolvedSlots !== null && Object.keys(resolvedSlots).length > 0;
 				const created = await tx.aiMessage.create({
 					data: {
 						conversationId,
@@ -367,8 +389,19 @@ export class AiService {
 						...(planDraft
 							? { planDraft: planDraft as unknown as Prisma.InputJsonValue }
 							: {}),
+						...(hasSlots
+							? { resolvedSlots: resolvedSlots as unknown as Prisma.InputJsonValue }
+							: {}),
 					},
 				});
+				if (createdProposalId && this.proposalService) {
+					await this.proposalService.attachMessageIdInTx(
+						tx,
+						scope,
+						createdProposalId,
+						created.id,
+					);
+				}
 				return {
 					id: created.id,
 					role: created.role,
@@ -376,6 +409,10 @@ export class AiService {
 					model: created.model,
 					planDraft:
 						(created.planDraft as AiPlanDraftDto | null | undefined) ?? null,
+					resolvedSlots:
+						(created.resolvedSlots as Record<string, ResolvedSlot> | null | undefined) ??
+						null,
+					proposalId: createdProposalId,
 					createdAt: created.createdAt,
 				};
 			});
@@ -420,6 +457,11 @@ export class AiService {
 		});
 		return rows
 			.reverse()
-			.map((row) => ({ role: row.role, content: row.content }));
+			.map((row) => ({
+				role: row.role,
+				content: row.content,
+				createdAt: row.createdAt.toISOString(),
+				hasFrozenSlots: row.resolvedSlots !== null,
+			}));
 	}
 }

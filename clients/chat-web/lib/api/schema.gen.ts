@@ -4721,6 +4721,18 @@ export interface components {
              * @example gpt-4.1-mini
              */
             modelKey?: string;
+            /**
+             * @description 页面来源上下文类型（home | account | plan | report）
+             * @enum {string}
+             */
+            pageContextType?: "home" | "account" | "plan" | "report";
+            /** @description 页面来源上下文标识（计划 ID 或币种代码） */
+            pageContextId?: string;
+            /**
+             * @description 前端入口带入的显式意图（plan_create | plan_adjust | ask）
+             * @enum {string}
+             */
+            explicitIntent?: "plan_create" | "plan_adjust" | "ask";
         };
         AiConversationSummaryDto: {
             /** @description 会话 ID（cuid） */
@@ -4816,6 +4828,12 @@ export interface components {
             model?: string | null;
             /** @description 助手消息关联的换汇计划草稿（未保存，需人工确认） */
             planDraft?: components["schemas"]["AiPlanDraftDto"] | null;
+            /** @description 永久冻结的确定性事实槽位快照（W42） */
+            resolvedSlots?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description 同轮生成并关联的 Agent 预演单 ID */
+            proposalId?: string | null;
         };
         AiMessageListDto: {
             /** @description 会话消息列表（createdAt 升序） */
@@ -4865,6 +4883,22 @@ export interface components {
              * @example true
              */
             orgToolsEnabled: boolean;
+        };
+        ResolvedSlotDto: {
+            /** @description 槽位规范键 */
+            key: string;
+            /** @description 原始精确值或日期 ISO */
+            value: string;
+            /** @description 规范展示文案 */
+            display: string;
+            /** @description 币种或量纲单位 */
+            unit: string;
+            /** @description 数据来源工具名 */
+            source: string;
+            /** @description 数据观测时间 ISO */
+            asOf: string;
+            /** @description 所属币种账本修订号（公共行情为 null） */
+            baseRevision?: string | null;
         };
     };
     responses: never;
