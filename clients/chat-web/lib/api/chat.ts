@@ -9,6 +9,11 @@ import {
 	isExpectedControlFlowApiError,
 } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema.gen";
+import type { ProposalView } from "@/lib/api/proposals";
+import type {
+	CollabExplicitIntent,
+	CollabPageContextType,
+} from "@/lib/auth/safe-redirect-path";
 import { getToken } from "@/lib/auth/token";
 import { getActiveOrganizationId } from "@/lib/api/client";
 
@@ -54,8 +59,29 @@ export interface AiStreamUsage {
 	outputTokens: number;
 }
 
+/** Stage 1 知禾 3 步进度事件 */
+export interface ZhiheStepEvent {
+	step: 1 | 2 | 3;
+	label: string;
+	state: "running" | "done";
+}
+
+/** Stage 1 知禾检视台信号（limit / noperm / onboarding_required / org_tools_disabled） */
+export interface ZhiheStageSignal {
+	state: "limit" | "noperm" | "onboarding_required" | "org_tools_disabled";
+	code: string;
+	message: string;
+	meta?: Record<string, unknown>;
+}
+
+/** Stage 1 确定性规则引擎校验回执 */
+export interface ZhiheVerification {
+	layer: "deterministic_rule";
+	fallbackUsed: boolean;
+}
+
 /**
- * SSE 帧判别联合（§4 帧协议：meta / tool / draft / token / done / error）。
+ * SSE 帧判别联合（§4 帧协议：meta / step / tool / draft / proposal / stage_signal / verification / token / done / error）。
  * 每帧 data 行为 JSON.stringify(完整载荷对象)——delta 含换行时整体转义，
  * 解析后还原为真实换行。
  */
@@ -66,8 +92,12 @@ export type AiStreamEvent =
 			userMessageId: string;
 			title: string;
 	  }
+	| { type: "step"; step: 1 | 2 | 3; label: string; state: "running" | "done" }
 	| { type: "tool"; name: string; state: "start" | "end" }
 	| { type: "draft"; draft: AiPlanDraft }
+	| { type: "proposal"; proposal: ProposalView }
+	| { type: "stage_signal"; signal: ZhiheStageSignal }
+	| { type: "verification"; verification: ZhiheVerification }
 	| { type: "token"; delta: string }
 	| {
 			type: "done";
@@ -136,6 +166,12 @@ export interface StreamMessageParams {
 	conversationId?: string;
 	/** 白名单模型 key：缺省走服务端默认回退（AI_DEFAULT_CHAT_MODEL） */
 	modelKey?: string;
+	/** 页面上下文类型（如从 /plans 或 /plans/:id 带入） */
+	pageContextType?: CollabPageContextType;
+	/** 页面上下文对象 ID */
+	pageContextId?: string;
+	/** 显式协作意图（plan_create / plan_adjust / ask） */
+	explicitIntent?: CollabExplicitIntent;
 	/** 客户端中断信号：透传 fetch，abort 时 reader 读取以 AbortError 拒绝 */
 	signal?: AbortSignal;
 }
@@ -193,6 +229,15 @@ async function openStreamResponse(
 				content: params.content,
 				...(params.modelKey !== undefined
 					? { modelKey: params.modelKey }
+					: {}),
+				...(params.pageContextType !== undefined
+					? { pageContextType: params.pageContextType }
+					: {}),
+				...(params.pageContextId !== undefined
+					? { pageContextId: params.pageContextId }
+					: {}),
+				...(params.explicitIntent !== undefined
+					? { explicitIntent: params.explicitIntent }
 					: {}),
 			}),
 			signal: params.signal,
@@ -381,6 +426,58 @@ function toStreamEvent(
 			return {
 				type: "draft",
 				draft: payload as unknown as AiPlanDraft,
+			};
+		case "step": {
+			const stepNum = payload.step;
+			if (stepNum !== 1 && stepNum !== 2 && stepNum !== 3) return undefined;
+			return {
+				type: "step",
+				step: stepNum,
+				label: String(payload.label ?? ""),
+				state: payload.state === "done" ? "done" : "running",
+			};
+		}
+		case "proposal": {
+			if (typeof payload.id !== "string" || payload.id.length === 0) {
+				return undefined;
+			}
+			return {
+				type: "proposal",
+				proposal: payload as unknown as ProposalView,
+			};
+		}
+		case "stage_signal": {
+			const st = payload.state;
+			if (
+				st !== "limit" &&
+				st !== "noperm" &&
+				st !== "onboarding_required" &&
+				st !== "org_tools_disabled"
+			) {
+				return undefined;
+			}
+			return {
+				type: "stage_signal",
+				signal: {
+					state: st,
+					code: String(payload.code ?? ""),
+					message: String(payload.message ?? ""),
+					...(payload.meta &&
+					typeof payload.meta === "object" &&
+					!Array.isArray(payload.meta)
+						? { meta: payload.meta as Record<string, unknown> }
+						: {}),
+				},
+			};
+		}
+		case "verification":
+			if (payload.layer !== "deterministic_rule") return undefined;
+			return {
+				type: "verification",
+				verification: {
+					layer: "deterministic_rule",
+					fallbackUsed: payload.fallbackUsed === true,
+				},
 			};
 		case "token":
 			return { type: "token", delta: String(payload.delta ?? "") };

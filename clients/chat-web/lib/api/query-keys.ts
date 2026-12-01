@@ -126,6 +126,23 @@ export const queryKeys = {
 			["ai", "messages", conversationId] as const,
 		models: () => ["ai", "models"] as const,
 	},
+	proposals: {
+		all: ["proposals"] as const,
+		summary: () => ["proposals", "summary"] as const,
+		list: (filters?: {
+			status?: string;
+			conversationId?: string;
+			limit?: number;
+		}) =>
+			[
+				"proposals",
+				"list",
+				filters?.status ?? "all",
+				filters?.conversationId ?? "all",
+				filters?.limit ?? "default",
+			] as const,
+		detail: (id: string) => ["proposals", "detail", id] as const,
+	},
 	// ToB R1 组织域（W20）：组织/成员/邀请/审计
 	organizations: {
 		all: ["organizations"] as const,
@@ -279,6 +296,20 @@ export function invalidateAfterLedgerMutation(
 	invalidateBusinessKey(queryClient, queryKeys.reminders.all);
 }
 
+/** 仅失效预演单汇总/列表/详情缓存（生成、微调、收起、批量清理、重算后调用） */
+export function invalidateProposalQueries(queryClient: QueryClient): void {
+	invalidateBusinessKey(queryClient, queryKeys.proposals.all);
+}
+
+/** 预演单确认入账后集中失效：预演单域 + 账本联动域（计划/账户/首页/报告/提醒） */
+export function invalidateAfterProposalCommit(
+	queryClient: QueryClient,
+	options?: { planId?: string },
+): void {
+	invalidateProposalQueries(queryClient);
+	invalidateAfterLedgerMutation(queryClient, options);
+}
+
 /**
  * 数据权利请求提交/撤回后统一失效（个人域 + 组织域）：
  * - 个人域：按精确键失效（不经 invalidateBusinessKey 的前缀匹配，不波及组织域）；
@@ -323,6 +354,7 @@ const UNSCOPED_ORG_DATA_KEYS: readonly QueryKey[] = [
 	queryKeys.reports.all,
 	queryKeys.ai.conversations(),
 	queryKeys.ai.messagesStem,
+	queryKeys.proposals.all,
 	queryKeys.members.all,
 	queryKeys.invitations.all,
 	queryKeys.auditLogs.all,

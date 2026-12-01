@@ -24,6 +24,7 @@ import {
 	useOrganizationRouting,
 } from "@/lib/hooks/use-organizations";
 import { AppBreadcrumb, PageLoading } from "@/components/base";
+import { DualModeHeaderToggle } from "@/components/business/collab";
 import { ReminderBell } from "@/components/business/reminder";
 import {
 	OrganizationPicker,
@@ -197,8 +198,15 @@ export default function ProtectedLayout({
 				    组织切换时整棵子树重新挂载——旧组织的数据、本地状态与命令式副作用不残留。
 				    豁免路由不重挂载（评审 R3-I01） */}
 				<OrganizationScopeBoundary bypass={orglessRouteAllowed}>
-					{/* 统一面包屑行：面包屑靠左，提醒铃铛靠右（全部子页面自动获得，页面内禁止重复实现） */}
-					<AppBreadcrumb actions={<ReminderBell />} />
+					{/* 统一面包屑行：面包屑靠左，双模切换 + 提醒铃铛靠右（全部子页面自动获得，页面内禁止重复实现） */}
+					<AppBreadcrumb
+						actions={
+							<div className="flex items-center gap-3">
+								<DualModeHeaderToggle />
+								<ReminderBell />
+							</div>
+						}
+					/>
 					{children}
 				</OrganizationScopeBoundary>
 			</main>

@@ -13,13 +13,22 @@ import {
 	type AiMessage,
 	type AiMessageListData,
 	type AiStreamEvent,
+	type ZhiheStepEvent,
 } from "@/lib/api/chat";
+import type {
+	CollabExplicitIntent,
+	CollabPageContextType,
+} from "@/lib/auth/safe-redirect-path";
 import {
 	AI_CONVERSATIONS_QUERY_STEM,
 	AI_MESSAGES_QUERY_STEM,
 	aiMessagesQueryKey,
 } from "@/lib/hooks/use-conversations";
-import { queryKeys, withOrgScope } from "@/lib/api/query-keys";
+import {
+	invalidateProposalQueries,
+	queryKeys,
+	withOrgScope,
+} from "@/lib/api/query-keys";
 import {
 	registerActiveStreamAbort,
 	releaseActiveStreamAbort,
@@ -52,6 +61,14 @@ const OPTIMISTIC_PREFIX = "optimistic-";
 
 /** 后端 SendMessageDto 契约：trim 后 1~2000 字符 */
 const CONTENT_MAX_LENGTH = 2000;
+
+const EMPTY_STEPS: readonly ZhiheStepEvent[] = [];
+
+export interface SendMessageOptions {
+	pageContextType?: CollabPageContextType | null;
+	pageContextId?: string | null;
+	explicitIntent?: CollabExplicitIntent | null;
+}
 
 function toErrorMessage(error: unknown): string {
 	if (error instanceof ApiError) return error.message;
@@ -99,6 +116,11 @@ export function useChat() {
 	const endStream = useChatStore((s) => s.endStream);
 	const appendStreamText = useChatStore((s) => s.appendStreamText);
 	const setStreamDraft = useChatStore((s) => s.setStreamDraft);
+	const upsertStreamStep = useChatStore((s) => s.upsertStreamStep);
+	const setStreamProposal = useChatStore((s) => s.setStreamProposal);
+	const setStreamStageSignal = useChatStore((s) => s.setStreamStageSignal);
+	const setStreamVerification = useChatStore((s) => s.setStreamVerification);
+	const setSelectedProposalId = useChatStore((s) => s.setSelectedProposalId);
 	const setToolActive = useChatStore((s) => s.setToolActive);
 	const setError = useChatStore((s) => s.setError);
 	const setNewChatError = useChatStore((s) => s.setNewChatError);
@@ -110,6 +132,18 @@ export function useChat() {
 	);
 	const streamDraft = useChatStore((s) =>
 		activeId !== null ? (s.streamDrafts[activeId] ?? null) : null,
+	);
+	const streamSteps = useChatStore((s) =>
+		activeId !== null ? (s.streamSteps[activeId] ?? EMPTY_STEPS) : EMPTY_STEPS,
+	);
+	const streamProposal = useChatStore((s) =>
+		activeId !== null ? (s.streamProposals[activeId] ?? null) : null,
+	);
+	const streamStageSignal = useChatStore((s) =>
+		activeId !== null ? (s.streamStageSignals[activeId] ?? null) : null,
+	);
+	const streamVerification = useChatStore((s) =>
+		activeId !== null ? (s.streamVerifications[activeId] ?? null) : null,
 	);
 	const toolActive = useChatStore((s) =>
 		activeId !== null ? s.toolActiveIds.includes(activeId) : false,
@@ -145,7 +179,10 @@ export function useChat() {
 	const abortRef = useRef<AbortController | null>(null);
 
 	const send = useCallback(
-		async (rawContent: string): Promise<void> => {
+		async (
+			rawContent: string,
+			options?: SendMessageOptions,
+		): Promise<void> => {
 			const content = rawContent.trim();
 			if (content === "" || content.length > CONTENT_MAX_LENGTH) return;
 			if (selectAnyStreaming(useChatStore.getState())) return; // 单流交互：UI 禁用外的兜底
@@ -215,6 +252,15 @@ export function useChat() {
 					content,
 					conversationId: conversationId ?? undefined,
 					...(selectedModel !== null ? { modelKey: selectedModel } : {}),
+					...(options?.pageContextType
+						? { pageContextType: options.pageContextType }
+						: {}),
+					...(options?.pageContextId
+						? { pageContextId: options.pageContextId }
+						: {}),
+					...(options?.explicitIntent
+						? { explicitIntent: options.explicitIntent }
+						: {}),
 					signal: abort.signal,
 				});
 			} catch (streamError) {
@@ -284,9 +330,35 @@ export function useChat() {
 								setToolActive(currentId, event.state === "start", event.name);
 							}
 							break;
+						case "step":
+							if (currentId !== null) {
+								upsertStreamStep(currentId, {
+									step: event.step,
+									label: event.label,
+									state: event.state,
+								});
+							}
+							break;
 						case "draft":
 							if (currentId !== null) {
 								setStreamDraft(currentId, event.draft);
+							}
+							break;
+						case "proposal":
+							if (currentId !== null) {
+								setStreamProposal(currentId, event.proposal);
+								setSelectedProposalId(event.proposal.id);
+								invalidateProposalQueries(queryClient);
+							}
+							break;
+						case "stage_signal":
+							if (currentId !== null) {
+								setStreamStageSignal(currentId, event.signal);
+							}
+							break;
+						case "verification":
+							if (currentId !== null) {
+								setStreamVerification(currentId, event.verification);
 							}
 							break;
 						case "token":
@@ -363,6 +435,7 @@ export function useChat() {
 					await queryClient.invalidateQueries({
 						queryKey: withOrgScope(sendOrgId, [...AI_CONVERSATIONS_QUERY_STEM]),
 					});
+					invalidateProposalQueries(queryClient);
 				}
 			}
 		},
@@ -375,6 +448,11 @@ export function useChat() {
 			endStream,
 			appendStreamText,
 			setStreamDraft,
+			upsertStreamStep,
+			setStreamProposal,
+			setStreamStageSignal,
+			setStreamVerification,
+			setSelectedProposalId,
 			setToolActive,
 			setError,
 			setNewChatError,
@@ -419,6 +497,14 @@ export function useChat() {
 		streamText,
 		/** 当前会话流式中的计划草稿卡片（无草稿为 null） */
 		streamDraft,
+		/** 当前会话知禾 3 步实时进度 */
+		streamSteps,
+		/** 当前会话本轮产出的预演单（无预演单为 null） */
+		streamProposal,
+		/** 当前会话本轮检视台信号（limit / noperm / onboarding_required / org_tools_disabled） */
+		streamStageSignal,
+		/** 当前会话本轮规则校验回执 */
+		streamVerification,
 		/** 当前会话正在执行工具查询 */
 		toolActive,
 		/** 当前会话正在执行的工具名 */

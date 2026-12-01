@@ -1,10 +1,18 @@
-import { ChatWorkspace } from "@/components/business/chat";
+"use client";
+
+import { Suspense } from "react";
+import { PageLoading } from "@/components/base";
+import { CollabWorkspace } from "@/components/business/collab";
 
 /**
- * AI 助手页（ai-assistant 技术方案 §5.2 瘦壳）。
- * 认证守卫在 (protected)/layout.tsx（勿在此重复）；
- * 会话/消息/流式状态由 use-chat 承载，展示由 business/chat 组件承载。
+ * 知禾双模协作工作台入口页（Stage 1 · W43）。
+ * 认证守卫在 (protected)/layout.tsx（勿在此重复）。
+ * Suspense 包裹以兼容 App Router 静态预渲染下的 `useSearchParams()`。
  */
 export default function ChatPage() {
-	return <ChatWorkspace />;
+	return (
+		<Suspense fallback={<PageLoading />}>
+			<CollabWorkspace />
+		</Suspense>
+	);
 }
