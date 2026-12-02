@@ -125,7 +125,7 @@ export function CollabWorkspace() {
 				? "请先完成首次建账以解锁账本问答"
 				: canDraft
 					? "组织只读与草稿工具已就绪"
-					: "组织只读问答模式";
+					: "组织只读工具已就绪（无草稿保存权限）";
 
 	const useUrlContext = !contextDismissed && collabContext.pageContextType !== null;
 

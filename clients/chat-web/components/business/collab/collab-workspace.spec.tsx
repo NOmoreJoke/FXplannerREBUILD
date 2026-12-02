@@ -10,6 +10,7 @@ const {
 	useProposalSummaryMock,
 	useSearchParamsMock,
 	useChatMock,
+	canMock,
 	sendMock,
 } = vi.hoisted(() => ({
 	useConversationsMock: vi.fn(),
@@ -18,6 +19,7 @@ const {
 	useProposalSummaryMock: vi.fn(),
 	useSearchParamsMock: vi.fn(),
 	useChatMock: vi.fn(),
+	canMock: vi.fn(),
 	sendMock: vi.fn(),
 }));
 
@@ -45,7 +47,7 @@ vi.mock("@/lib/hooks/use-models", () => ({
 
 vi.mock("@/lib/hooks/use-organization-capabilities", () => ({
 	useOrganizationCapabilities: () => ({
-		can: () => true,
+		can: canMock,
 		isLoading: false,
 		onboardingCompleted: true,
 		isTeamWorkspace: false,
@@ -100,6 +102,7 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		Element.prototype.scrollIntoView = vi.fn();
+		canMock.mockReturnValue(true);
 		useChatMock.mockReturnValue({
 			activeId: null,
 			messages: [],
@@ -293,5 +296,14 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 		rerender(<CollabWorkspace />);
 
 		expect(screen.queryByTestId("proposal-stage-error-retry")).toBeNull();
+	});
+
+	it("VIEWER 等无 agent.draft 权限角色保留「组织只读工具已就绪（无草稿保存权限）」状态文案", () => {
+		canMock.mockImplementation((perm: string) => perm !== "agent.draft");
+		render(<CollabWorkspace />);
+
+		expect(screen.getByTestId("chat-org-tools-status").textContent).toBe(
+			"组织只读工具已就绪（无草稿保存权限）",
+		);
 	});
 });

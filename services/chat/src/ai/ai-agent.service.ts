@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import { AccountService } from "../account/account.service";
 import { AuditService } from "../audit/audit.service";
@@ -36,7 +37,11 @@ import type {
 } from "./agents/zhihe.state";
 import type { AiPlanDraftDto } from "./dto/ai.dto";
 import { AI_RUNTIME_CONFIG, type AiRuntimeConfig } from "./llm/ai-runtime-config";
-import { AI_LLM_FACTORY, type AiLlmFactory } from "./llm/llm-factory";
+import {
+	AI_LLM_FACTORY,
+	type AiLlmFactory,
+	E2E_FAKE_REPLY,
+} from "./llm/llm-factory";
 import { createAccountSummaryTool } from "./tools/account-summary-tool";
 import { createDraftPlanTool } from "./tools/draft-plan-tool";
 import { createPlanCostTool } from "./tools/plan-cost-tool";
@@ -448,16 +453,26 @@ export class AiAgentService {
 
 		const result: Awaited<ReturnType<typeof runZhiheGraph>> = graphOutput;
 		const content = result.finalReply;
-		for (
-			let offset = 0;
-			offset < content.length;
-			offset += STREAM_TOKEN_SLICE_SIZE
-		) {
+		const useSlowFakeStream =
+			this.config.e2eFakeStream &&
+			this.config.e2eFakeIntervalMs > 0 &&
+			content === E2E_FAKE_REPLY;
+		const sliceSize = useSlowFakeStream ? 1 : STREAM_TOKEN_SLICE_SIZE;
+		const sliceDelayMs = useSlowFakeStream ? this.config.e2eFakeIntervalMs : 0;
+
+		for (let offset = 0; offset < content.length; offset += sliceSize) {
 			if (params.signal.aborted) return;
 			yield {
 				type: "token",
-				delta: content.slice(offset, offset + STREAM_TOKEN_SLICE_SIZE),
+				delta: content.slice(offset, offset + sliceSize),
 			};
+			if (sliceDelayMs > 0 && offset + sliceSize < content.length) {
+				try {
+					await delay(sliceDelayMs, undefined, { signal: params.signal });
+				} catch {
+					return;
+				}
+			}
 		}
 
 		this.logger.log(

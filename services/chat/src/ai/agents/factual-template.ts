@@ -163,11 +163,30 @@ export function buildFactualFallbackReply(
 	}
 
 	if (planSlots.length > 0) {
+		const planNames: string[] = [];
+		for (const finding of params.findings) {
+			if (finding.toolName !== "list_plan_exposure" || !Array.isArray(finding.rawJson.plans)) {
+				continue;
+			}
+			for (const item of finding.rawJson.plans) {
+				if (
+					typeof item === "object" &&
+					item !== null &&
+					"untrustedPlanName" in item &&
+					typeof item.untrustedPlanName === "string" &&
+					item.untrustedPlanName.trim().length > 0
+				) {
+					planNames.push(item.untrustedPlanName.trim());
+				}
+			}
+		}
+		const nameSuffix =
+			planNames.length > 0 ? `（涉及计划：${planNames.slice(0, 5).join("、")}）` : "";
 		const refs = planSlots
 			.slice(0, 6)
 			.map((s) => `${s.key.split(".").slice(2).join(" ")}：{{${s.key}}}`);
 		const { renderedText, renderedSlots } = renderSlotPlaceholders(
-			`已核对${subject}当前计划排期与缺口：${refs.join("；")}。如需生成调整预演单，可以直接告诉我调整方向。`,
+			`已核对${subject}当前计划排期与缺口${nameSuffix}：${refs.join("；")}。如需生成调整预演单，可以直接告诉我调整方向。`,
 			params.slotRegistry,
 		);
 		return {
