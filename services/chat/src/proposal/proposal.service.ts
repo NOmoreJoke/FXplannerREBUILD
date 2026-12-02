@@ -182,6 +182,11 @@ function resolveTargetInvalidatedReason(
 			return "原计划已取消或已完成，不可再记录使用，本预演单已自动收起，账本没有任何额外变动";
 		}
 	}
+	if (kind === "TX_BUY") {
+		if (code === "PLAN_NOT_FOUND") {
+			return "关联计划已不存在，本预演单已自动收起，账本没有任何额外变动";
+		}
+	}
 	if (kind === "CORRECTION_APPLY") {
 		if (
 			error instanceof CorrectionTargetNotFoundException ||
@@ -191,6 +196,16 @@ function resolveTargetInvalidatedReason(
 		}
 	}
 	return null;
+}
+
+function isCorrectionTargetOrQuoteConflict(error: unknown): boolean {
+	if (!(error instanceof HttpException)) {
+		return false;
+	}
+	const code = asRecord(error.getResponse()).code;
+	return (
+		code === "CORRECTION_TARGET_CHANGED" || code === "CORRECTION_QUOTE_CHANGED"
+	);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -369,6 +384,41 @@ export class ProposalService {
 		const ttlHours = env.AGENT_PROPOSAL_TTL_HOURS;
 		const activeLimit = env.AGENT_PROPOSAL_ACTIVE_LIMIT;
 
+		// W45 P1-1 / P1-5：所有外网取价（TX_BUY 参考价校验、初始持仓改币种历史回补）均在开启 Postgres 事务与拿锁前执行
+		const canPrecheck =
+			can(actor.role, "agent.draft") && can(actor.role, requiredPerm);
+		let verifiedTxBuyQuote: Awaited<
+			ReturnType<ProposalService["resolveReferenceRateForTxBuy"]>
+		> | null = null;
+		if (
+			params.kind === "TX_BUY" &&
+			params.quoteAt !== null &&
+			params.quoteAt !== undefined &&
+			canPrecheck
+		) {
+			const rawCurrency =
+				typeof params.inputPayload.currencyCode === "string"
+					? params.inputPayload.currencyCode.trim().toUpperCase()
+					: "";
+			const rawQty =
+				typeof params.inputPayload.quantity === "string"
+					? params.inputPayload.quantity.trim()
+					: "";
+			if (
+				rawCurrency.length > 0 &&
+				/^\d+(\.\d+)?$/.test(rawQty) &&
+				Number(rawQty) > 0
+			) {
+				verifiedTxBuyQuote = await this.resolveReferenceRateForTxBuy(
+					actor,
+					rawCurrency,
+					rawQty,
+				);
+			}
+		} else if (params.kind === "CORRECTION_APPLY" && canPrecheck) {
+			await this.warmCorrectionQuoteOutsideTx(actor, params.inputPayload);
+		}
+
 		try {
 			return await this.prisma.$transaction(async (tx) => {
 				const latestRole = await lockOrganizationForActor(tx, actor);
@@ -416,6 +466,13 @@ export class ProposalService {
 				// I-4：严禁由 Agent 工具入参预置人类确认/乐观锁时间戳/版本字段
 				const sanitizedInput: Record<string, unknown> = {
 					...params.inputPayload,
+					...(verifiedTxBuyQuote
+						? {
+								exchangeRate: verifiedTxBuyQuote.exchangeRate,
+								principalAmount: verifiedTxBuyQuote.principalAmount,
+								quantity: verifiedTxBuyQuote.quantity,
+							}
+						: {}),
 				};
 				delete sanitizedInput.confirmReopen;
 				delete sanitizedInput.expectedUpdatedAt;
@@ -424,11 +481,17 @@ export class ProposalService {
 				delete sanitizedInput.expectedUsageImpact;
 				delete sanitizedInput.previewQuoteKey;
 
+				const effectiveQuoteAt = verifiedTxBuyQuote
+					? verifiedTxBuyQuote.quoteAt
+					: (params.quoteAt ?? null);
 				const prepared = await this.buildProposalSnapshotInTx(tx, actor, {
 					kind: params.kind,
 					inputPayload: sanitizedInput,
 					defaultPrepPreference: preferences.prepPreference,
-					quoteAt: params.quoteAt ?? null,
+					quoteAt: effectiveQuoteAt,
+					...(verifiedTxBuyQuote
+						? { existingSnapshot: verifiedTxBuyQuote.quoteMeta }
+						: {}),
 				});
 
 				const targetIdForKey =
@@ -436,7 +499,9 @@ export class ProposalService {
 						? String(prepared.normalizedInput.planId ?? "")
 						: params.kind === "CORRECTION_APPLY"
 							? String(prepared.normalizedInput.targetId ?? "")
-							: null;
+							: params.kind === "TX_BUY"
+								? `${String(prepared.normalizedInput.currencyCode ?? "")}:${String(prepared.normalizedInput.quantity ?? "")}:${String(prepared.normalizedInput.principalAmount ?? "")}`
+								: null;
 				const supersedeKey =
 					params.supersedeKey !== undefined
 						? params.supersedeKey
@@ -501,7 +566,7 @@ export class ProposalService {
 							prepared.previewSnapshot as Prisma.InputJsonValue,
 						baseRevisions: prepared.baseRevisions as Prisma.InputJsonValue,
 						targetVersion: prepared.targetVersion,
-						quoteAt: params.quoteAt ?? null,
+						quoteAt: effectiveQuoteAt,
 						expiresAt,
 					},
 				});
@@ -654,6 +719,9 @@ export class ProposalService {
 			originalInput,
 			inputPatch,
 		);
+		if (row.kind === "CORRECTION_APPLY") {
+			await this.warmCorrectionQuoteOutsideTx(actor, mergedInput);
+		}
 		const preferences = await resolveOrganizationPreferences(
 			this.prisma,
 			actor.organizationId,
@@ -704,6 +772,36 @@ export class ProposalService {
 		const now = new Date();
 		let deniedRole: OrganizationRole = actor.role;
 		let deniedPermission: Permission = "agent.draft";
+
+		// W45 P1-1：若确认对象为 CORRECTION_APPLY，在进入持锁写事务之前预热初始持仓改币种报价
+		if (can(actor.role, "agent.draft") && can(actor.role, "correction.apply")) {
+			const preRow = await this.prisma.agentProposal.findFirst({
+				where: { id, ...orgWhere(actor), createdById: actor.userId },
+				select: { kind: true, status: true, inputPayload: true },
+			});
+			if (
+				preRow &&
+				preRow.kind === "CORRECTION_APPLY" &&
+				isActiveProposalStatus(preRow.status)
+			) {
+				const baseInput = asRecord(preRow.inputPayload);
+				let effectiveInputForWarm = baseInput;
+				try {
+					effectiveInputForWarm = dto.inputPayload
+						? this.mergeEditableInput(
+								preRow.kind,
+								baseInput,
+								dto.inputPayload,
+							)
+						: baseInput;
+				} catch (error) {
+					if (!(error instanceof ProposalInvalidParamsException)) {
+						throw error;
+					}
+				}
+				await this.warmCorrectionQuoteOutsideTx(actor, effectiveInputForWarm);
+			}
+		}
 
 		let outcome: ConfirmTxOutcome;
 		try {
@@ -1044,18 +1142,64 @@ export class ProposalService {
 					const correctionDto = this.toCorrectionRequestDto(
 						prepared.normalizedInput,
 					);
-					committedCorrection = await this.correctionService.applyInTx(
-						tx,
-						actor,
-						correctionDto,
-						{
-							requestId,
-							skipOrgLock: true,
-							verifiedRole: latestRole,
-							agentRunId: proposal.agentRunId,
-							auditDetailExtra,
-						},
-					);
+					try {
+						committedCorrection = await this.correctionService.applyInTx(
+							tx,
+							actor,
+							correctionDto,
+							{
+								requestId,
+								skipOrgLock: true,
+								verifiedRole: latestRole,
+								agentRunId: proposal.agentRunId,
+								auditDetailExtra,
+							},
+						);
+					} catch (error) {
+						if (!isCorrectionTargetOrQuoteConflict(error)) {
+							throw error;
+						}
+						// D-S2-3：CORRECTION_TARGET_CHANGED / CORRECTION_QUOTE_CHANGED 统一落库 STALE 并在事务外抛 409 PROPOSAL_STALE
+						const refreshedPrepared = await this.buildProposalSnapshotInTx(
+							tx,
+							actor,
+							{
+								kind: "CORRECTION_APPLY",
+								inputPayload: effectiveRawInput,
+								defaultPrepPreference: preferences.prepPreference,
+							},
+						);
+						const freshDiff = computePreviewDiff(
+							oldSnapshot,
+							refreshedPrepared.previewSnapshot,
+						);
+						await tx.agentProposal.updateMany({
+							where: {
+								id: proposal.id,
+								...orgWhere(actor),
+								createdById: actor.userId,
+							},
+							data: {
+								status: "STALE",
+								inputPayload:
+									refreshedPrepared.normalizedInput as Prisma.InputJsonValue,
+								previewSnapshot:
+									refreshedPrepared.previewSnapshot as Prisma.InputJsonValue,
+								baseRevisions:
+									refreshedPrepared.baseRevisions as Prisma.InputJsonValue,
+								targetVersion: refreshedPrepared.targetVersion,
+							},
+						});
+						return {
+							outcome: "STALE",
+							staleReason: "TARGET_CHANGED",
+							message:
+								"账本在你预览后发生了更新，请对比最新试算并勾选确认后再记入账本",
+							diff: freshDiff,
+							refreshedPreview: refreshedPrepared.previewSnapshot,
+							baseRevisions: refreshedPrepared.baseRevisions,
+						};
+					}
 					committedTargetType = "correction";
 					committedTargetId = committedCorrection.correctionId;
 				}
@@ -1362,58 +1506,16 @@ export class ProposalService {
 				"currencyCode",
 			).toUpperCase();
 			const existingQty = readRequiredString(existingInput, "quantity");
-			const preferences = await resolveOrganizationPreferences(
-				this.prisma,
-				actor.organizationId,
-			);
-			if (!preferences) {
-				throw new OnboardingNotCompletedException(
-					"尚未完成首次建账，请先前往 /onboarding 完成建账后再试算",
-				);
-			}
-			const latestResult = await this.rateService.getLatestForBooking(
-				preferences.baseCurrency,
-				[currencyCode],
-			);
-			const rateItem =
-				"items" in latestResult ? latestResult.items?.[0] : latestResult;
-			if (!rateItem || !("rate" in rateItem)) {
-				throw new ProposalInvalidParamsException(
-					"当前无法获取最新参考汇率，请稍后重试或改用实际成交单据录入",
-				);
-			}
-			const rawRateValue = rateItem.sellRate ?? rateItem.rate;
-			const newRate = roundRateTo8(rawRateValue);
-			const baseDp = getCurrency(preferences.baseCurrency)?.decimalPlaces ?? 2;
-			const quoteDp = getCurrency(currencyCode)?.decimalPlaces ?? 2;
-			const recalcPrincipal = finalAmountOf(existingQty, newRate, baseDp);
-			const matchesQty = receivedAmountOf(recalcPrincipal, newRate, quoteDp).eq(
+			refreshedQuote = await this.resolveReferenceRateForTxBuy(
+				actor,
+				currencyCode,
 				existingQty,
 			);
-			const matchesImplied = impliedRate(
-				recalcPrincipal,
-				existingQty,
-				quoteDp,
-			).eq(newRate);
-			const finalQty =
-				matchesQty || matchesImplied
-					? existingQty
-					: receivedAmountOf(recalcPrincipal, newRate, quoteDp).toFixed(quoteDp);
-			const validUntilMs = new Date(rateItem.validUntil).getTime();
-			const confirmedAt =
-				Number.isFinite(validUntilMs) && validUntilMs > QUOTE_TTL_MS
-					? new Date(validUntilMs - QUOTE_TTL_MS)
-					: now;
-			refreshedQuote = {
-				exchangeRate: newRate.toFixed(8),
-				principalAmount: recalcPrincipal.toFixed(baseDp),
-				quantity: finalQty,
-				quoteAt: confirmedAt,
-				quoteMeta: {
-					quoteSource: rateItem.source,
-					quoteObservedAt: rateItem.observedAt,
-				},
-			};
+		} else if (kind === "CORRECTION_APPLY" && canPrecheckRecompute) {
+			await this.warmCorrectionQuoteOutsideTx(
+				actor,
+				asRecord(existing.inputPayload),
+			);
 		}
 
 		try {
@@ -1999,6 +2101,107 @@ export class ProposalService {
 		};
 	}
 
+	/**
+	 * 锁外/事务外预热初始持仓改币种的历史参考报价（W45 P1-1），避免持锁事务内触发 HTTP 回补或嵌套事务。
+	 */
+	private async warmCorrectionQuoteOutsideTx(
+		actor: ActorContext,
+		rawInput: Record<string, unknown>,
+	): Promise<void> {
+		if (rawInput.targetType !== "INITIAL_HOLDING") return;
+		const targetId =
+			typeof rawInput.targetId === "string" ? rawInput.targetId.trim() : "";
+		if (!targetId) return;
+		if (
+			!rawInput.changes ||
+			typeof rawInput.changes !== "object" ||
+			Array.isArray(rawInput.changes)
+		) {
+			return;
+		}
+		await this.correctionService.warmHoldingCurrencyQuoteIfNeeded(actor, {
+			targetType: "INITIAL_HOLDING",
+			targetId,
+			changes: rawInput.changes as Record<string, unknown>,
+		});
+	}
+
+	/**
+	 * 锁外/事务外校验并反查最新有效参考汇率（W45 P1-5 & P2-1）：
+	 * - 严格从 `rateItem.validUntil` 反推 `confirmedAt = validUntil - QUOTE_TTL_MS`，禁止用 `now` 兜底伪造新鲜度；
+	 * - 基于真实汇率联动计算三元组，保证落库前后满足 `assertSelfConsistent`。
+	 */
+	private async resolveReferenceRateForTxBuy(
+		actor: ActorContext,
+		currencyCode: string,
+		existingQty: string,
+	): Promise<{
+		exchangeRate: string;
+		principalAmount: string;
+		quantity: string;
+		quoteAt: Date;
+		quoteMeta: {
+			quoteSource: string;
+			quoteObservedAt: string;
+		};
+	}> {
+		const normalizedCurrency = currencyCode.trim().toUpperCase();
+		const preferences = await resolveOrganizationPreferences(
+			this.prisma,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次建账，请先前往 /onboarding 完成建账后再试算",
+			);
+		}
+		const latestResult = await this.rateService.getLatestForBooking(
+			preferences.baseCurrency,
+			[normalizedCurrency],
+		);
+		const rateItem =
+			"items" in latestResult ? latestResult.items?.[0] : latestResult;
+		if (!rateItem || !("rate" in rateItem)) {
+			throw new ProposalInvalidParamsException(
+				"当前无法获取最新参考汇率，请稍后重试或改用实际成交单据录入",
+			);
+		}
+		const validUntilMs = Date.parse(rateItem.validUntil);
+		const confirmedAtMs = validUntilMs - QUOTE_TTL_MS;
+		if (!Number.isFinite(validUntilMs) || confirmedAtMs <= 0) {
+			throw new ProposalInvalidParamsException(
+				"参考汇率确认时间无效，请稍后重试或改用实际成交单据录入",
+			);
+		}
+		const rawRateValue = rateItem.sellRate ?? rateItem.rate;
+		const newRate = roundRateTo8(rawRateValue);
+		const baseDp = getCurrency(preferences.baseCurrency)?.decimalPlaces ?? 2;
+		const quoteDp = getCurrency(normalizedCurrency)?.decimalPlaces ?? 2;
+		const recalcPrincipal = finalAmountOf(existingQty, newRate, baseDp);
+		const matchesQty = receivedAmountOf(recalcPrincipal, newRate, quoteDp).eq(
+			existingQty,
+		);
+		const matchesImplied = impliedRate(
+			recalcPrincipal,
+			existingQty,
+			quoteDp,
+		).eq(newRate);
+		const finalQty =
+			matchesQty || matchesImplied
+				? existingQty
+				: receivedAmountOf(recalcPrincipal, newRate, quoteDp).toFixed(quoteDp);
+		return {
+			exchangeRate: newRate.toFixed(8),
+			principalAmount: recalcPrincipal.toFixed(baseDp),
+			quantity: finalQty,
+			quoteAt: new Date(confirmedAtMs),
+			quoteMeta: {
+				quoteSource: rateItem.source,
+				quoteObservedAt: rateItem.observedAt,
+			},
+		};
+	}
+
 	private async buildProposalSnapshotInTx(
 		db: ProposalSnapshotDb,
 		actor: ActorContext,
@@ -2243,6 +2446,7 @@ export class ProposalService {
 			actor,
 			reqDto,
 			db,
+			{ backfill: false },
 		);
 		const finalInput: Record<string, unknown> = {
 			...baseCorrection,
@@ -2421,8 +2625,14 @@ export class ProposalService {
 			built.normalizedInput,
 			"expectedUsageImpact",
 		);
+		const userEditedCorrectionInputs =
+			readOptionalTrimmedString(params.originalInput, "reason") !==
+				parsed.reason ||
+			JSON.stringify(asRecord(params.originalInput.changes)) !==
+				JSON.stringify(parsed.changes);
 		const usageImpactChanged =
 			parsed.targetType === "USAGE" &&
+			!userEditedCorrectionInputs &&
 			storedUsageImpact !== undefined &&
 			nextUsageImpact !== undefined &&
 			storedUsageImpact !== nextUsageImpact;

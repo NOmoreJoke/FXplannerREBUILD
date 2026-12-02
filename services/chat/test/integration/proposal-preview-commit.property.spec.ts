@@ -203,6 +203,7 @@ describe("Proposal Preview ≡ Commit 等价不变量属性测试（Stage 2 W45 
 		);
 
 		let remainingPlanAlloc = new Prisma.Decimal("1500");
+		let remainingKnownLot = new Prisma.Decimal("500");
 		await fc.assert(
 			fc.asyncProperty(fc.integer({ min: 50_00, max: 350_00 }), async (cents) => {
 				const amount = new Prisma.Decimal(cents).div(100);
@@ -230,6 +231,9 @@ describe("Proposal Preview ≡ Commit 等价不变量属性测试（Stage 2 W45 
 						gap: string;
 					};
 				};
+				// P2-2：FIFO 先耗尽含已知手续费批 1（500），越界消费未知手续费批 2（1000）起 hasUnknownFee 必为 true
+				const expectedHasUnknownFee = amount.gt(remainingKnownLot);
+				expect(snap.hasUnknownFee).toBe(expectedHasUnknownFee);
 
 				const confirmRes = await proposalService.confirm(
 					fifoActor,
@@ -267,6 +271,10 @@ describe("Proposal Preview ≡ Commit 等价不变量属性测试（Stage 2 W45 
 					);
 				}
 
+				remainingKnownLot = Prisma.Decimal.max(
+					0,
+					remainingKnownLot.sub(amount),
+				);
 				remainingPlanAlloc = remainingPlanAlloc.sub(amount);
 			}),
 			{ numRuns: 5 },
@@ -326,8 +334,10 @@ describe("Proposal Preview ≡ Commit 等价不变量属性测试（Stage 2 W45 
 		const usageId = (await proposalService.confirm(corrActor, useProp.id, {}))
 			.committedUsage!.usage.id;
 
+		let prevFeeCents: number | null = null;
 		await fc.assert(
 			fc.asyncProperty(fc.integer({ min: 100, max: 9900 }), async (feeCents) => {
+				if (feeCents === prevFeeCents) return;
 				const fee = new Prisma.Decimal(feeCents).div(100).toFixed(2);
 				const proposal = await proposalService.createPendingFromAgent(
 					corrActor,
@@ -367,8 +377,257 @@ describe("Proposal Preview ≡ Commit 等价不变量属性测试（Stage 2 W45 
 				expect((allocSum._sum.cost ?? new Prisma.Decimal(0)).toFixed(4)).toBe(
 					expectedCost,
 				);
+				prevFeeCents = feeCents;
 			}),
 			{ numRuns: 5 },
 		);
+	});
+
+	it("property (CORRECTION_APPLY / USAGE): V4 指纹与计划补分配 Preview ≡ Commit", async () => {
+		const usageCorrLedger = await createOrgLedger(app, prisma, "prop-ucorr", []);
+		trackedLedgers.push(usageCorrLedger);
+		const m = await prisma.membership.findUniqueOrThrow({
+			where: {
+				organizationId_userId: {
+					organizationId: usageCorrLedger.orgId,
+					userId: usageCorrLedger.owner.userId,
+				},
+			},
+		});
+		const actor: ActorContext = {
+			userId: usageCorrLedger.owner.userId,
+			organizationId: usageCorrLedger.orgId,
+			membershipId: m.id,
+			role: "OWNER",
+		};
+
+		await seedOrgInitialHolding(prisma, {
+			organizationId: usageCorrLedger.orgId,
+			userId: usageCorrLedger.owner.userId,
+			currencyCode: "USD",
+			amount: "1000",
+			rate: "7.10",
+			cost: "7100",
+			confirmedAt: new Date("2026-09-01T00:00:00.000Z"),
+		});
+		const planId = await seedPlanWithAllocation(
+			prisma,
+			usageCorrLedger.owner.userId,
+			{
+				organizationId: usageCorrLedger.orgId,
+				name: "使用更正属性计划",
+				targetCurrency: "USD",
+				targetAmount: "1000",
+				allocatedAmount: "400",
+			},
+		);
+		const useProp = await proposalService.createPendingFromAgent(actor, {
+			kind: "USAGE_RECORD",
+			inputPayload: {
+				planId,
+				amount: "150.00",
+				usedAt: T_YESTERDAY,
+			},
+		});
+		const usageId = (await proposalService.confirm(actor, useProp.id, {}))
+			.committedUsage!.usage.id;
+
+		let prevAmountCents = 150_00;
+		await fc.assert(
+			fc.asyncProperty(fc.integer({ min: 50_00, max: 600_00 }), async (cents) => {
+				if (cents === prevAmountCents) return;
+				const nextAmount = new Prisma.Decimal(cents).div(100).toFixed(2);
+				const proposal = await proposalService.createPendingFromAgent(actor, {
+					kind: "CORRECTION_APPLY",
+					inputPayload: {
+						targetType: "USAGE",
+						targetId: usageId,
+						reason: `属性使用更正 ${nextAmount}`,
+						changes: { amount: nextAmount },
+					},
+				});
+				expect(
+					typeof (proposal.inputPayload as Record<string, unknown>)
+						.expectedUsageImpact,
+				).toBe("string");
+
+				const snap = proposal.previewSnapshot as {
+					impacts: {
+						balances: Array<{ currencyCode: string; after: string }>;
+						allocations: Array<{
+							planId: string;
+							amountAfter: string;
+							usedAfter: string;
+						}>;
+						costs: Array<{ usageId: string; costAfter: string | null }>;
+					};
+				};
+				await proposalService.confirm(actor, proposal.id, {});
+
+				const dbAccount = await prisma.account.findFirstOrThrow({
+					where: { organizationId: usageCorrLedger.orgId, currencyCode: "USD" },
+				});
+				expect(dbAccount.balance.toFixed(4)).toBe(
+					snap.impacts.balances.find((b) => b.currencyCode === "USD")!.after,
+				);
+				const dbAlloc = await prisma.planAllocation.findUniqueOrThrow({
+					where: { planId },
+				});
+				const allocImpact = snap.impacts.allocations.find(
+					(a) => a.planId === planId,
+				);
+				if (allocImpact) {
+					expect(dbAlloc.amount.toFixed(4)).toBe(allocImpact.amountAfter);
+					expect(dbAlloc.usedAmount.toFixed(4)).toBe(allocImpact.usedAfter);
+				} else {
+					expect(dbAlloc.usedAmount.toFixed(2)).toBe(nextAmount);
+				}
+				const allocSum = await prisma.usageLotAllocation.aggregate({
+					where: { usageId },
+					_sum: { cost: true },
+				});
+				expect((allocSum._sum.cost ?? new Prisma.Decimal(0)).toFixed(4)).toBe(
+					snap.impacts.costs.find((c) => c.usageId === usageId)!.costAfter,
+				);
+				prevAmountCents = cents;
+			}),
+			{ numRuns: 5 },
+		);
+	});
+
+	it("property (CORRECTION_APPLY / INITIAL_HOLDING): 改金额与改币种（previewQuoteKey 链）Preview ≡ Commit", async () => {
+		const holdCorrLedger = await createOrgLedger(app, prisma, "prop-hcorr", []);
+		trackedLedgers.push(holdCorrLedger);
+		const m = await prisma.membership.findUniqueOrThrow({
+			where: {
+				organizationId_userId: {
+					organizationId: holdCorrLedger.orgId,
+					userId: holdCorrLedger.owner.userId,
+				},
+			},
+		});
+		const actor: ActorContext = {
+			userId: holdCorrLedger.owner.userId,
+			organizationId: holdCorrLedger.orgId,
+			membershipId: m.id,
+			role: "OWNER",
+		};
+
+		const holdingConfirmedAt = new Date("2026-09-01T00:00:00.000Z");
+		const seeded = await seedOrgInitialHolding(prisma, {
+			organizationId: holdCorrLedger.orgId,
+			userId: holdCorrLedger.owner.userId,
+			currencyCode: "USD",
+			amount: "1000",
+			rate: "7.10",
+			cost: "7100",
+			confirmedAt: holdingConfirmedAt,
+		});
+		const rateRows = await prisma.$transaction([
+			prisma.exchangeRate.upsert({
+				where: {
+					base_quote_observedAt: {
+						base: "CNY",
+						quote: "USD",
+						observedAt: holdingConfirmedAt,
+					},
+				},
+				update: { rate: new Prisma.Decimal("7.10"), sellRate: new Prisma.Decimal("7.12"), source: "abc" },
+				create: {
+					base: "CNY",
+					quote: "USD",
+					rate: new Prisma.Decimal("7.10"),
+					sellRate: new Prisma.Decimal("7.12"),
+					source: "abc",
+					observedAt: holdingConfirmedAt,
+				},
+			}),
+			prisma.exchangeRate.upsert({
+				where: {
+					base_quote_observedAt: {
+						base: "CNY",
+						quote: "EUR",
+						observedAt: holdingConfirmedAt,
+					},
+				},
+				update: { rate: new Prisma.Decimal("7.80"), sellRate: new Prisma.Decimal("7.85"), source: "abc" },
+				create: {
+					base: "CNY",
+					quote: "EUR",
+					rate: new Prisma.Decimal("7.80"),
+					sellRate: new Prisma.Decimal("7.85"),
+					source: "abc",
+					observedAt: holdingConfirmedAt,
+				},
+			}),
+		]);
+
+		try {
+			let currentCcy: "USD" | "EUR" = "USD";
+			let prevAmountCents = 1000_00;
+			await fc.assert(
+				fc.asyncProperty(
+					fc.integer({ min: 100_00, max: 2000_00 }),
+					fc.boolean(),
+					async (cents, switchCcy) => {
+						if (cents === prevAmountCents && !switchCcy) return;
+						const nextCcy: "USD" | "EUR" = switchCcy
+							? currentCcy === "USD"
+								? "EUR"
+								: "USD"
+							: currentCcy;
+						const nextAmount = new Prisma.Decimal(cents).div(100).toFixed(2);
+						const changes: Record<string, unknown> = {
+							amount: nextAmount,
+							...(nextCcy !== currentCcy ? { currencyCode: nextCcy } : {}),
+						};
+						const proposal = await proposalService.createPendingFromAgent(
+							actor,
+							{
+								kind: "CORRECTION_APPLY",
+								inputPayload: {
+									targetType: "INITIAL_HOLDING",
+									targetId: seeded.holdingId,
+									reason: `初始持仓属性更正 ${nextCcy} ${nextAmount}`,
+									changes,
+								},
+							},
+						);
+						const inputObj = proposal.inputPayload as Record<string, unknown>;
+						if (nextCcy !== currentCcy) {
+							expect(typeof inputObj.previewQuoteKey).toBe("string");
+						}
+						const snap = proposal.previewSnapshot as {
+							impacts: {
+								balances: Array<{ currencyCode: string; after: string }>;
+							};
+						};
+						await proposalService.confirm(actor, proposal.id, {});
+
+						const dbHolding = await prisma.initialHolding.findUniqueOrThrow({
+							where: { id: seeded.holdingId },
+						});
+						expect(dbHolding.currencyCode).toBe(nextCcy);
+						expect(dbHolding.amount.toFixed(2)).toBe(nextAmount);
+						for (const bal of snap.impacts.balances) {
+							const acc = await prisma.account.findFirstOrThrow({
+								where: {
+									organizationId: holdCorrLedger.orgId,
+									currencyCode: bal.currencyCode,
+								},
+							});
+							expect(acc.balance.toFixed(4)).toBe(bal.after);
+						}
+						currentCcy = nextCcy;
+						prevAmountCents = cents;
+					},
+				),
+				{ numRuns: 4 },
+			);
+		} finally {
+			await prisma.exchangeRate.deleteMany({
+				where: { id: { in: rateRows.map((r) => r.id) } },
+			});
+		}
 	});
 });

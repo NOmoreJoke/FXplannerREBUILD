@@ -92,6 +92,14 @@ describe("proposal-rules", () => {
 		);
 		expect(buildSupersedeKey(null, "PLAN_CREATE")).toBeNull();
 		expect(buildSupersedeKey("   ", "PLAN_ADJUST", "p1")).toBeNull();
+		// W45 P1-4：TX_BUY 须带逐笔区分量才生成 supersedeKey；不传则返回 null 以免同会话多笔买入互相静默作废
+		expect(buildSupersedeKey("conv-1", "TX_BUY")).toBeNull();
+		expect(buildSupersedeKey("conv-1", "TX_BUY", "USD:100.00:710.00")).toBe(
+			"conv:conv-1:TX_BUY:USD:100.00:710.00",
+		);
+		expect(buildSupersedeKey("conv-1", "TX_BUY", "USD:100.00:710.00")).not.toBe(
+			buildSupersedeKey("conv-1", "TX_BUY", "EUR:50.00:400.00"),
+		);
 	});
 
 	it("evaluateProposalExpiry 严格边界：expiresAt 与 quoteTtlMs", () => {
@@ -226,6 +234,32 @@ describe("proposal-rules", () => {
 			"caps.allocatableBalance",
 			"caps.maxAllocatable",
 		]);
+
+		// W45 P2-6：CORRECTION_APPLY 的 impacts.warnings 变化须被 computePreviewDiff 捕获
+		const corrWarnDiff = computePreviewDiff(
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "tx-1",
+				diff: [],
+				impacts: { balances: [], allocations: [], costs: [], warnings: [] },
+				blockers: [],
+			},
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "tx-1",
+				diff: [],
+				impacts: {
+					balances: [],
+					allocations: [],
+					costs: [],
+					warnings: ["存在未知手续费批次，使用成本为最低估计"],
+				},
+				blockers: [],
+			},
+		);
+		expect(corrWarnDiff.map((d) => d.field)).toEqual(["impacts.warnings"]);
 	});
 
 	it("property (N-13): computeFieldDiff 与 computePreviewDiff 满足自反零差与不可变对称不变量", () => {
@@ -270,7 +304,10 @@ describe("proposal-rules", () => {
 	});
 
 	it("Stage 2 W45：TX_BUY / USAGE_RECORD / CORRECTION_APPLY 的 supersedeKey、fieldDiff 与 previewDiff", () => {
-		expect(buildSupersedeKey("c1", "TX_BUY")).toBe("conv:c1:TX_BUY");
+		expect(buildSupersedeKey("c1", "TX_BUY")).toBeNull();
+		expect(buildSupersedeKey("c1", "TX_BUY", "USD:100.00:710.00")).toBe(
+			"conv:c1:TX_BUY:USD:100.00:710.00",
+		);
 		expect(buildSupersedeKey("c1", "USAGE_RECORD", "plan-9")).toBe(
 			"conv:c1:USAGE_RECORD:plan-9",
 		);

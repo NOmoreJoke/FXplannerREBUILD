@@ -200,6 +200,10 @@ export type CorrectionDb = Pick<
 	| "$queryRaw"
 >;
 
+export interface CorrectionPreviewOptions {
+	backfill?: boolean;
+}
+
 export interface CorrectionWriteTxOptions {
 	requestId?: string | null;
 	skipOrgLock?: boolean;
@@ -298,10 +302,17 @@ export class CorrectionService {
 		actor: ReadScope,
 		dto: CorrectionRequestDto,
 		db?: CorrectionDb,
+		options?: CorrectionPreviewOptions,
 	): Promise<CorrectionPreviewDto> {
 		this.assertSupportedTargetType(dto.targetType);
 		if (db) {
-			const evaluation = await this.evaluate(db, actor, dto, "preview");
+			const evaluation = await this.evaluate(
+				db,
+				actor,
+				dto,
+				"preview",
+				options,
+			);
 			const preview = this.buildPreview(evaluation);
 			return dto.targetType === "USAGE"
 				? { ...preview, expectedUsageImpact: this.usageImpactFingerprint(dto, preview) }
@@ -309,15 +320,54 @@ export class CorrectionService {
 		}
 		if (dto.targetType === "USAGE") {
 			const evaluation = await this.prisma.$transaction(
-				(tx) => this.evaluate(tx, actor, dto, "preview"),
+				(tx) => this.evaluate(tx, actor, dto, "preview", options),
 				{ isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
 			);
 			const preview = this.buildPreview(evaluation);
 			return { ...preview, expectedUsageImpact: this.usageImpactFingerprint(dto, preview) };
 		}
 		return this.buildPreview(
-			await this.evaluate(this.prisma, actor, dto, "preview"),
+			await this.evaluate(this.prisma, actor, dto, "preview", options),
 		);
+	}
+
+	/**
+	 * 锁外/事务外预热初始持仓改币种的历史参考报价（Stage 2 W45 / P1-1）：
+	 * 严禁在持有 Postgres 组织行锁 / 账户锁的事务内部做外部牌价 HTTP 回补或开嵌套 $transaction。
+	 */
+	async warmHoldingCurrencyQuoteIfNeeded(
+		scope: ReadScope,
+		dto: {
+			targetType: CorrectionTargetTypeValue;
+			targetId: string;
+			changes: Record<string, unknown>;
+		},
+	): Promise<void> {
+		if (dto.targetType !== "INITIAL_HOLDING") return;
+		const rawCurrency = dto.changes.currencyCode;
+		if (typeof rawCurrency !== "string") return;
+		const nextCode = rawCurrency.trim().toUpperCase();
+		if (!nextCode) return;
+
+		const preferences = await resolveOrganizationPreferences(
+			this.prisma,
+			scope.organizationId,
+		);
+		const baseCurrency = preferences?.baseCurrency?.trim();
+		if (!baseCurrency || nextCode === baseCurrency) return;
+
+		const holding = await this.prisma.initialHolding.findFirst({
+			where: { id: dto.targetId, ...orgWhere(scope) },
+			select: { currencyCode: true, confirmedAt: true },
+		});
+		if (holding && holding.currencyCode !== nextCode) {
+			await this.rateService.findQuoteAt(
+				baseCurrency,
+				nextCode,
+				holding.confirmedAt,
+				{ backfill: true },
+			);
+		}
 	}
 
 	/**
@@ -764,6 +814,7 @@ export class CorrectionService {
 		actor: ReadScope,
 		dto: CorrectionRequestDto,
 		mode: "preview" | "apply",
+		options?: CorrectionPreviewOptions,
 	): Promise<Evaluation> {
 		const target = await this.loadTarget(
 			db,
@@ -796,7 +847,15 @@ export class CorrectionService {
 		if (target.type === "USAGE") {
 			return this.evaluateUsage(db, dto, target.usage, settings, actor);
 		}
-		return this.evaluateHolding(db, dto, target.holding, settings, mode, actor);
+		return this.evaluateHolding(
+			db,
+			dto,
+			target.holding,
+			settings,
+			mode,
+			actor,
+			options,
+		);
 	}
 
 	/** 交易更正评估：变更解析 → 受影响币种重放（改币种时两币种各自全量）→ 校验 → 影响面 */
@@ -1141,6 +1200,7 @@ export class CorrectionService {
 		settings: { baseCurrency: string; ledgerStartedAt: Date | null } | null,
 		mode: "preview" | "apply",
 		scope: ReadScope,
+		options?: CorrectionPreviewOptions,
 	): Promise<Evaluation> {
 		const changes = parseCorrectionChanges(dto.changes as Record<string, unknown>, {
 			targetType: "INITIAL_HOLDING",
@@ -1200,12 +1260,12 @@ export class CorrectionService {
 					"该币种已有初始记录；请在对应币种账户的初始记录中发起更正",
 				);
 			}
-			// 取价放在所有账本读取之后，提交仅查缓存，重放和落库使用同一份已确认报价。
+			// 取价放在所有账本读取之后，提交及事务内预览仅查缓存，外网回补由事务前 pre-warm 承担。
 			const quote = await this.rateService.findQuoteAt(
 				baseCurrency,
 				nextCode,
 				original.confirmedAt,
-				{ backfill: mode === "preview" },
+				{ backfill: options?.backfill ?? (mode === "preview") },
 			);
 			if (!quote) {
 				throw new RateQuoteUnavailableException();

@@ -121,7 +121,9 @@ export function requiredPermissionForKind(kind: ProposalKind): Permission {
  * 构建同会话连续微调的幂等替代键（supersedeKey）：
  * - 有绑定具体目标（PLAN_ADJUST 的 planId / USAGE_RECORD 的 planId / CORRECTION_APPLY 的 targetId）：
  *   `conv:<convId>:<kind>:<targetId>`
- * - 无绑定目标（PLAN_CREATE / TX_BUY）：`conv:<convId>:<kind>`
+ * - 买入记录（TX_BUY）：按逐笔区分量（币种:数量:本金）构建 `conv:<convId>:TX_BUY:<discriminator>`；
+ *   若缺省区分量返回 null，避免同会话多笔不同买入草稿互相静默作废（W45 P1-4）；
+ * - 无绑定目标（PLAN_CREATE）：`conv:<convId>:<kind>`
  * - 非会话直接构建：null
  */
 export function buildSupersedeKey(
@@ -132,6 +134,9 @@ export function buildSupersedeKey(
 	const conv = conversationId?.trim();
 	if (!conv) return null;
 	const target = targetId?.trim();
+	if (kind === "TX_BUY") {
+		return target ? `conv:${conv}:TX_BUY:${target}` : null;
+	}
 	if (
 		(kind === "PLAN_ADJUST" ||
 			kind === "USAGE_RECORD" ||
@@ -563,6 +568,11 @@ function extractSnapshotMetricMap(
 				field: "impacts.costs",
 				label: "使用成本影响",
 				value: canonicalJsonString(impacts.costs ?? []),
+			},
+			{
+				field: "impacts.warnings",
+				label: "费用与重放提醒",
+				value: canonicalJsonString(impacts.warnings ?? []),
 			},
 			{
 				field: "blockers",
