@@ -11,6 +11,7 @@ import {
 	computePreviewDiff,
 	evaluateProposalExpiry,
 	isActiveProposalStatus,
+	isImplementedProposalKind,
 	isProposalKind,
 	isStage1ProposalKind,
 	isTerminalProposalStatus,
@@ -39,8 +40,10 @@ describe("proposal-rules", () => {
 	it("类型识别与权限映射准确", () => {
 		for (const kind of PROPOSAL_KINDS) {
 			expect(isProposalKind(kind)).toBe(true);
+			expect(isImplementedProposalKind(kind)).toBe(true);
 		}
 		expect(isProposalKind("OTHER")).toBe(false);
+		expect(isImplementedProposalKind("OTHER")).toBe(false);
 		expect(isStage1ProposalKind("PLAN_CREATE")).toBe(true);
 		expect(isStage1ProposalKind("PLAN_ADJUST")).toBe(true);
 		expect(isStage1ProposalKind("TX_BUY")).toBe(false);
@@ -264,5 +267,107 @@ describe("proposal-rules", () => {
 			),
 			{ numRuns: 100 },
 		);
+	});
+
+	it("Stage 2 W45：TX_BUY / USAGE_RECORD / CORRECTION_APPLY 的 supersedeKey、fieldDiff 与 previewDiff", () => {
+		expect(buildSupersedeKey("c1", "TX_BUY")).toBe("conv:c1:TX_BUY");
+		expect(buildSupersedeKey("c1", "USAGE_RECORD", "plan-9")).toBe(
+			"conv:c1:USAGE_RECORD:plan-9",
+		);
+		expect(buildSupersedeKey("c1", "CORRECTION_APPLY", "tx-7")).toBe(
+			"conv:c1:CORRECTION_APPLY:tx-7",
+		);
+
+		// feeAmount "0" 与 null 严格区分；changes 键序不影响等价比较
+		expect(
+			computeFieldDiff(
+				{ feeAmount: null, changes: { a: "1", b: "2" } },
+				{ feeAmount: "0", changes: { b: "2", a: "1" } },
+			),
+		).toEqual({
+			feeAmount: { before: null, after: "0" },
+		});
+
+		const txDiff = computePreviewDiff(
+			{
+				kind: "TX_BUY",
+				currencyCode: "JPY",
+				quantity: "100000.0000",
+				principalAmount: "4800.0000",
+				feeAmount: null,
+				totalCost: null,
+				exchangeRate: "0.04800000",
+				unitCost: "0.0480000000",
+				planId: null,
+				balanceBefore: "0.0000",
+				balanceAfter: "100000.0000",
+			},
+			{
+				kind: "TX_BUY",
+				currencyCode: "JPY",
+				quantity: "100000.0000",
+				principalAmount: "4800.0000",
+				feeAmount: null,
+				totalCost: null,
+				exchangeRate: "0.04800000",
+				unitCost: "0.0480000000",
+				planId: null,
+				balanceBefore: "50000.0000",
+				balanceAfter: "150000.0000",
+			},
+		);
+		expect(txDiff.map((d) => d.field)).toEqual(["balanceBefore", "balanceAfter"]);
+
+		const usageDiff = computePreviewDiff(
+			{
+				kind: "USAGE_RECORD",
+				planId: "p1",
+				currencyCode: "USD",
+				amount: "100.0000",
+				totalCost: "710.0000",
+				hasUnknownFee: false,
+				accountBalanceBefore: "500.0000",
+				accountBalanceAfter: "400.0000",
+				planAfter: { remainingAllocation: "200.0000", gap: "0.0000" },
+				slices: [{ lotId: "l1", quantity: "100.0000", cost: "710.0000", feeUnknown: false }],
+			},
+			{
+				kind: "USAGE_RECORD",
+				planId: "p1",
+				currencyCode: "USD",
+				amount: "100.0000",
+				totalCost: "725.0000",
+				hasUnknownFee: true,
+				accountBalanceBefore: "500.0000",
+				accountBalanceAfter: "400.0000",
+				planAfter: { remainingAllocation: "200.0000", gap: "0.0000" },
+				slices: [{ lotId: "l2", quantity: "100.0000", cost: "725.0000", feeUnknown: true }],
+			},
+		);
+		expect(usageDiff.map((d) => d.field)).toEqual([
+			"totalCost",
+			"hasUnknownFee",
+			"slices",
+		]);
+
+		const corrDiff = computePreviewDiff(
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "t1",
+				diff: [{ field: "feeAmount", before: null, after: "10.0000" }],
+				impacts: { balances: [{ currencyCode: "USD", before: "100.0000", after: "100.0000" }], allocations: [], costs: [] },
+				blockers: [],
+			},
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "t1",
+				diff: [{ field: "feeAmount", before: null, after: "10.0000" }],
+				impacts: { balances: [{ currencyCode: "USD", before: "200.0000", after: "200.0000" }], allocations: [], costs: [] },
+				blockers: [],
+			},
+		);
+		expect(corrDiff.map((d) => d.field)).toEqual(["impacts.balances"]);
 	});
 });

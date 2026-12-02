@@ -15,6 +15,6 @@ import { CorrectionService } from "./correction.service";
 	controllers: [CorrectionController],
 	// Logger 由 Nest 内置 @Injectable 提供，显式注册供 CorrectionService 注入（onboarding.module 先例）
 	providers: [CorrectionService, Logger],
-	exports: [],
+	exports: [CorrectionService],
 })
 export class CorrectionModule {}

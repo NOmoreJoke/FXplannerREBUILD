@@ -13,7 +13,10 @@ import {
 	Max,
 	Min,
 } from "class-validator";
+import { CorrectionApplyResultDto } from "../../correction/dto/correction.dto";
 import { PlanDetailDto, PlanDto } from "../../plan/dto/plan.dto";
+import { TransactionDto } from "../../transaction/dto/transaction.dto";
+import { CreateUsageRespDto } from "../../usage/dto/usage.dto";
 import { PROPOSAL_KINDS, PROPOSAL_STATUSES } from "../proposal-rules";
 
 /** 提案模块 DTO（OpenAPI 契约唯一来源；Goal #7 W41） */
@@ -232,6 +235,27 @@ export class ProposalConfirmResultDto {
 		nullable: true,
 	})
 	committedPlanDetail?: PlanDetailDto | null;
+
+	@ApiPropertyOptional({
+		description: "TX_BUY 确认落库后的正式买入交易",
+		type: TransactionDto,
+		nullable: true,
+	})
+	committedTransaction?: TransactionDto | null;
+
+	@ApiPropertyOptional({
+		description: "USAGE_RECORD 确认落库后的使用记录与计划资金面快照",
+		type: CreateUsageRespDto,
+		nullable: true,
+	})
+	committedUsage?: CreateUsageRespDto | null;
+
+	@ApiPropertyOptional({
+		description: "CORRECTION_APPLY 确认落库后的更正结果",
+		type: CorrectionApplyResultDto,
+		nullable: true,
+	})
+	committedCorrection?: CorrectionApplyResultDto | null;
 
 	@ApiProperty({
 		description: "账本期间有他处变更但本次结果一致，已静默刷新基准修订号并完成入账",

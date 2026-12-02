@@ -215,3 +215,68 @@ export class TransactionErrorDto {
 	})
 	message!: string;
 }
+
+/** 买入交易只读预演结果（Stage 2 W45：ProposalService 试算与前端预览共用） */
+export class TransactionPreviewDto {
+	@ApiProperty({ description: "买入币种（ISO 4217）", example: "USD", type: String })
+	currencyCode!: string;
+
+	@ApiProperty({ description: "当前组织本位币", example: "CNY", type: String })
+	baseCurrency!: string;
+
+	@ApiProperty({ description: "到账外币数量（4 位）", example: "10000.0000", type: String })
+	quantity!: string;
+
+	@ApiProperty({ description: "本金金额（本位币，4 位）", example: "72480.0000", type: String })
+	principalAmount!: string;
+
+	@ApiProperty({
+		description: "手续费（本位币，4 位；null = 未知）",
+		example: "42.0000",
+		type: String,
+		nullable: true,
+	})
+	feeAmount!: string | null;
+
+	@ApiProperty({
+		description: "交易总成本 = 本金 + 手续费（4 位；手续费未知时为 null）",
+		example: "72522.0000",
+		type: String,
+		nullable: true,
+	})
+	totalCost!: string | null;
+
+	@ApiProperty({ description: "手续费是否明确", example: true, type: Boolean })
+	feeKnown!: boolean;
+
+	@ApiProperty({ description: "汇率（1 外币 = X 本位币，8 位）", example: "7.24800000", type: String })
+	exchangeRate!: string;
+
+	@ApiProperty({ description: "单位成本（10 位）", example: "7.2522000000", type: String })
+	unitCost!: string;
+
+	@ApiProperty({
+		description: "关联计划 ID（可空）",
+		example: "cmb1...",
+		type: String,
+		nullable: true,
+	})
+	planId!: string | null;
+
+	@ApiProperty({
+		description: "关联计划名称（可空）",
+		example: "学费计划",
+		type: String,
+		nullable: true,
+	})
+	planName!: string | null;
+
+	@ApiProperty({ description: "交易日期（ISO 8601 UTC）", example: "2026-09-20T00:00:00.000Z", type: String })
+	transactedAt!: string;
+
+	@ApiProperty({ description: "记入前组织账户余额（4 位）", example: "5000.0000", type: String })
+	balanceBefore!: string;
+
+	@ApiProperty({ description: "记入后组织账户余额（4 位）", example: "15000.0000", type: String })
+	balanceAfter!: string;
+}

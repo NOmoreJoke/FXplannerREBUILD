@@ -186,7 +186,7 @@ interface CurrencyLedgerContext {
 }
 
 /** evaluate 的最小 DB 接口（PrismaService 与事务客户端均满足；plan.service CapsDb 先例） */
-type CorrectionDb = Pick<
+export type CorrectionDb = Pick<
 	Prisma.TransactionClient,
 	| "initialHolding"
 	| "transaction"
@@ -199,6 +199,15 @@ type CorrectionDb = Pick<
 	| "organizationSettings"
 	| "$queryRaw"
 >;
+
+export interface CorrectionWriteTxOptions {
+	requestId?: string | null;
+	skipOrgLock?: boolean;
+	verifiedRole?: OrganizationRole;
+	agentRunId?: string | null;
+	auditDetailExtra?: Record<string, unknown>;
+	onDeniedRole?: (role: OrganizationRole) => void;
+}
 
 /** evaluate 的完整产物：preview 序列化为 CorrectionPreviewDto，apply 据此落库 */
 interface Evaluation {
@@ -288,8 +297,16 @@ export class CorrectionService {
 	async preview(
 		actor: ReadScope,
 		dto: CorrectionRequestDto,
+		db?: CorrectionDb,
 	): Promise<CorrectionPreviewDto> {
 		this.assertSupportedTargetType(dto.targetType);
+		if (db) {
+			const evaluation = await this.evaluate(db, actor, dto, "preview");
+			const preview = this.buildPreview(evaluation);
+			return dto.targetType === "USAGE"
+				? { ...preview, expectedUsageImpact: this.usageImpactFingerprint(dto, preview) }
+				: preview;
+		}
 		if (dto.targetType === "USAGE") {
 			const evaluation = await this.prisma.$transaction(
 				(tx) => this.evaluate(tx, actor, dto, "preview"),
@@ -301,6 +318,43 @@ export class CorrectionService {
 		return this.buildPreview(
 			await this.evaluate(this.prisma, actor, dto, "preview"),
 		);
+	}
+
+	/**
+	 * 只读探测更正目标当前币种、版本号与更新时间（Stage 2 W45：供 ProposalService 在锁前/锁内获取基线）。
+	 * 不存在或跨组织统一抛 404 CORRECTION_TARGET_NOT_FOUND。
+	 */
+	async inspectTargetInDb(
+		scope: ReadScope,
+		targetType: CorrectionTargetTypeValue,
+		targetId: string,
+		db: CorrectionDb = this.prisma,
+	): Promise<{
+		currencyCode: string;
+		version: number | null;
+		updatedAtIso: string;
+	}> {
+		this.assertSupportedTargetType(targetType);
+		const loaded = await this.loadTarget(db, scope, targetType, targetId);
+		if (loaded.type === "TRANSACTION") {
+			return {
+				currencyCode: loaded.transaction.currencyCode,
+				version: loaded.transaction.version,
+				updatedAtIso: loaded.transaction.updatedAt.toISOString(),
+			};
+		}
+		if (loaded.type === "USAGE") {
+			return {
+				currencyCode: loaded.usage.currencyCode,
+				version: loaded.usage.version,
+				updatedAtIso: loaded.usage.updatedAt.toISOString(),
+			};
+		}
+		return {
+			currencyCode: loaded.holding.currencyCode,
+			version: null,
+			updatedAtIso: loaded.holding.updatedAt.toISOString(),
+		};
 	}
 
 	private buildPreview(evaluation: Evaluation): CorrectionPreviewDto {
@@ -368,23 +422,18 @@ export class CorrectionService {
 		);
 		let deniedRole: OrganizationRole = actor.role;
 		try {
-			return await this.prisma.$transaction(async (tx) => {
-				// 资格只认锁内重读的最新角色：请求在组织锁上等待期间可能已被降权 / 移除
-				const latestRole = await lockOrganizationForActor(tx, actor);
-				if (!can(latestRole, "correction.apply")) {
-					deniedRole = latestRole;
-					throw new PermissionDeniedException();
-				}
-				return this.applyInTransaction(tx, actor, dto, beforeTarget, requestId);
-			});
+			return await this.prisma.$transaction((tx) =>
+				this.applyInTx(tx, actor, dto, {
+					requestId,
+					onDeniedRole: (role) => {
+						deniedRole = role;
+					},
+				}),
+			);
 		} catch (error) {
 			if (error instanceof PermissionDeniedException) {
 				await this.recordDeniedAudit(actor, deniedRole, requestId);
 				throw error;
-			}
-			// V4 已令此前的 USAGE 预览失效。预览本身遇到 V4 仍返回原业务原因。
-			if (dto.targetType === "USAGE" && error instanceof CorrectionNotAllowedException) {
-				throw new CorrectionTargetChangedException(USAGE_IMPACT_CHANGED);
 			}
 			// 复核不通过（V1~V4 类业务拦截）：主事务已回滚，事务外尽力写 FAILED 尝试留痕
 			// 与 FAILED 审计（doc 09:76-84「失败也保存尝试记录」；留痕失败仅记日志，不影响错误响应）
@@ -405,6 +454,36 @@ export class CorrectionService {
 						reason: recordError instanceof Error ? recordError.message : String(recordError),
 					});
 				});
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * 事务内提交更正（Stage 2 W45：供 apply 与 ProposalService.confirm 单事务原子调用）：
+	 * 当 options.skipOrgLock=true 时须传入锁内已重读的 verifiedRole。
+	 */
+	async applyInTx(
+		tx: Prisma.TransactionClient,
+		actor: ActorContext,
+		dto: CorrectionRequestDto,
+		options: CorrectionWriteTxOptions = {},
+	): Promise<CorrectionApplyResultDto> {
+		this.assertSupportedTargetType(dto.targetType);
+		const latestRole =
+			options.skipOrgLock && options.verifiedRole
+				? options.verifiedRole
+				: await lockOrganizationForActor(tx, actor);
+		if (!can(latestRole, "correction.apply")) {
+			options.onDeniedRole?.(latestRole);
+			throw new PermissionDeniedException();
+		}
+		try {
+			return await this.applyInTransaction(tx, actor, dto, options);
+		} catch (error) {
+			// V4 已令此前的 USAGE 预览失效。预览本身遇到 V4 仍返回原业务原因。
+			if (dto.targetType === "USAGE" && error instanceof CorrectionNotAllowedException) {
+				throw new CorrectionTargetChangedException(USAGE_IMPACT_CHANGED);
 			}
 			throw error;
 		}
@@ -505,9 +584,9 @@ export class CorrectionService {
 		tx: Prisma.TransactionClient,
 		actor: ActorContext,
 		dto: CorrectionRequestDto,
-		_beforeTarget: LoadedTarget,
-		requestId: string | null,
+		options: CorrectionWriteTxOptions,
 	): Promise<CorrectionApplyResultDto> {
+		const requestId = options.requestId ?? null;
 		// ① 组织建账态：未建账不允许更正（与记交易 / 记使用 / 改计划写入口同一道 BE-03 防线）
 		const preferences = await resolveOrganizationPreferences(
 			tx,
@@ -625,7 +704,8 @@ export class CorrectionService {
 			targetType: auditTargetType(evaluation.targetType),
 			targetId: evaluation.targetId,
 			result: "SUCCESS",
-			requestId: requestId ?? null,
+			requestId,
+			agentRunId: options.agentRunId ?? null,
 			detail: {
 				correctionId: correction.id,
 				targetVersion,
@@ -639,6 +719,7 @@ export class CorrectionService {
 				...(usageAllocationAudit
 					? { allocation: usageAllocationAudit }
 					: {}),
+				...(options.auditDetailExtra ?? {}),
 			},
 		});
 

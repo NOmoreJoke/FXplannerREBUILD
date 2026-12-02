@@ -4636,6 +4636,12 @@ export interface components {
             committedPlan?: components["schemas"]["PlanDto"] | null;
             /** @description PLAN_ADJUST 确认落库后的正式计划详情 */
             committedPlanDetail?: components["schemas"]["PlanDetailDto"] | null;
+            /** @description TX_BUY 确认落库后的正式买入交易 */
+            committedTransaction?: components["schemas"]["TransactionDto"] | null;
+            /** @description USAGE_RECORD 确认落库后的使用记录与计划资金面快照 */
+            committedUsage?: components["schemas"]["CreateUsageRespDto"] | null;
+            /** @description CORRECTION_APPLY 确认落库后的更正结果 */
+            committedCorrection?: components["schemas"]["CorrectionApplyResultDto"] | null;
             /** @description 账本期间有他处变更但本次结果一致，已静默刷新基准修订号并完成入账 */
             revisionRefreshed: boolean;
         };
@@ -4695,6 +4701,133 @@ export interface components {
             message: string;
             /** @description 409 PROPOSAL_ACTIVE_LIMIT_EXCEEDED 上限详情（PROPOSAL_INVALID_TRANSITION 无此字段） */
             data?: components["schemas"]["ProposalLimitDataDto"];
+        };
+        TransactionPreviewDto: {
+            /**
+             * @description 买入币种（ISO 4217）
+             * @example USD
+             */
+            currencyCode: string;
+            /**
+             * @description 当前组织本位币
+             * @example CNY
+             */
+            baseCurrency: string;
+            /**
+             * @description 到账外币数量（4 位）
+             * @example 10000.0000
+             */
+            quantity: string;
+            /**
+             * @description 本金金额（本位币，4 位）
+             * @example 72480.0000
+             */
+            principalAmount: string;
+            /**
+             * @description 手续费（本位币，4 位；null = 未知）
+             * @example 42.0000
+             */
+            feeAmount: string | null;
+            /**
+             * @description 交易总成本 = 本金 + 手续费（4 位；手续费未知时为 null）
+             * @example 72522.0000
+             */
+            totalCost: string | null;
+            /**
+             * @description 手续费是否明确
+             * @example true
+             */
+            feeKnown: boolean;
+            /**
+             * @description 汇率（1 外币 = X 本位币，8 位）
+             * @example 7.24800000
+             */
+            exchangeRate: string;
+            /**
+             * @description 单位成本（10 位）
+             * @example 7.2522000000
+             */
+            unitCost: string;
+            /**
+             * @description 关联计划 ID（可空）
+             * @example cmb1...
+             */
+            planId: string | null;
+            /**
+             * @description 关联计划名称（可空）
+             * @example 学费计划
+             */
+            planName: string | null;
+            /**
+             * @description 交易日期（ISO 8601 UTC）
+             * @example 2026-09-20T00:00:00.000Z
+             */
+            transactedAt: string;
+            /**
+             * @description 记入前组织账户余额（4 位）
+             * @example 5000.0000
+             */
+            balanceBefore: string;
+            /**
+             * @description 记入后组织账户余额（4 位）
+             * @example 15000.0000
+             */
+            balanceAfter: string;
+        };
+        UsagePreviewLotSliceDto: {
+            /** @description 成本批次 ID */
+            lotId: string;
+            /**
+             * @description 批次来源类型
+             * @enum {string}
+             */
+            sourceType: "INITIAL" | "PURCHASE";
+            /** @description 来源记录 ID */
+            sourceId: string;
+            /** @description 批次取得时间（ISO 8601） */
+            acquiredAt: string;
+            /** @description 批次单位成本（10 位） */
+            unitCost: string;
+            /** @description 扣减前批次剩余数量（4 位） */
+            remainingBefore: string;
+            /** @description 本次拟使用数量（4 位） */
+            quantity: string;
+            /** @description 扣减后批次剩余数量（4 位） */
+            remainingAfter: string;
+            /** @description 本批拟分摊成本（4 位） */
+            cost: string;
+            /** @description 该批次买入时手续费是否未知（未知时成本为最低估计） */
+            feeUnknown: boolean;
+        };
+        UsagePreviewDto: {
+            /** @description 计划 ID */
+            planId: string;
+            /** @description 计划名称（可空） */
+            planName: string | null;
+            /** @description 币种（ISO 4217） */
+            currencyCode: string;
+            /** @description 当前组织本位币 */
+            baseCurrency: string;
+            /** @description 本次使用外币金额（4 位） */
+            amount: string;
+            /** @description 使用日期（ISO 8601 UTC） */
+            usedAt: string;
+            /** @description 备注（可空） */
+            remark: string | null;
+            /** @description FIFO 拟分摊合计成本（本位币，4 位） */
+            totalCost: string;
+            /** @description 是否命中手续费未知批次（为 true 时应提示最低估计） */
+            hasUnknownFee: boolean;
+            /** @description FIFO 逐批扣减明细 */
+            slices: components["schemas"]["UsagePreviewLotSliceDto"][];
+            /** @description 记入前组织账户余额（4 位） */
+            accountBalanceBefore: string;
+            /** @description 记入后组织账户余额（4 位） */
+            accountBalanceAfter: string;
+            /** @description 记入前计划资金面快照 */
+            planBefore: components["schemas"]["PlanFundSummaryDto"];
+            /** @description 记入后计划资金面快照 */
+            planAfter: components["schemas"]["PlanFundSummaryDto"];
         };
         ListConversationsQueryDto: {
             /**

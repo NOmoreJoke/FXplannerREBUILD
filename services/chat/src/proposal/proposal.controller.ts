@@ -33,6 +33,10 @@ import { OrganizationLockGuard } from "../authorization/guards/organization-lock
 import { PermissionGuard } from "../authorization/guards/permission.guard";
 import { extractRequestId } from "../authorization/request-id";
 import {
+	CorrectionApplyResultDto,
+	CorrectionPreviewDto,
+} from "../correction/dto/correction.dto";
+import {
 	AdjustCapsDto,
 	AdjustImpactDto,
 	AdjustPreviewResultDto,
@@ -43,6 +47,17 @@ import {
 	PlanDto,
 	PlanInstallmentDto,
 } from "../plan/dto/plan.dto";
+import {
+	TransactionDto,
+	TransactionPreviewDto,
+} from "../transaction/dto/transaction.dto";
+import {
+	CreateUsageRespDto,
+	PlanFundSummaryDto,
+	UsageDto,
+	UsagePreviewDto,
+	UsagePreviewLotSliceDto,
+} from "../usage/dto/usage.dto";
 import {
 	BatchDismissProposalsDto,
 	BatchDismissResultDto,
@@ -100,6 +115,15 @@ import { ProposalService } from "./proposal.service";
 	AdjustCapsDto,
 	AdjustImpactDto,
 	PlanAdjustSnapshotDto,
+	TransactionDto,
+	TransactionPreviewDto,
+	UsageDto,
+	PlanFundSummaryDto,
+	CreateUsageRespDto,
+	UsagePreviewDto,
+	UsagePreviewLotSliceDto,
+	CorrectionApplyResultDto,
+	CorrectionPreviewDto,
 )
 @ApiForbiddenResponse({
 	description: "403 PERMISSION_DENIED 或双锁阻断",

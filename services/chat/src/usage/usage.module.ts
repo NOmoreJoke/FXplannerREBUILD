@@ -15,5 +15,6 @@ import { UsageService } from "./usage.service";
 	imports: [AuthorizationModule],
 	controllers: [UsageController],
 	providers: [UsageService],
+	exports: [UsageService],
 })
 export class UsageModule {}

@@ -10166,6 +10166,36 @@
               }
             ]
           },
+          "committedTransaction": {
+            "description": "TX_BUY 确认落库后的正式买入交易",
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TransactionDto"
+              }
+            ]
+          },
+          "committedUsage": {
+            "description": "USAGE_RECORD 确认落库后的使用记录与计划资金面快照",
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CreateUsageRespDto"
+              }
+            ]
+          },
+          "committedCorrection": {
+            "description": "CORRECTION_APPLY 确认落库后的更正结果",
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CorrectionApplyResultDto"
+              }
+            ]
+          },
           "revisionRefreshed": {
             "type": "boolean",
             "description": "账本期间有他处变更但本次结果一致，已静默刷新基准修订号并完成入账"
@@ -10344,6 +10374,252 @@
         "required": [
           "code",
           "message"
+        ]
+      },
+      "TransactionPreviewDto": {
+        "type": "object",
+        "properties": {
+          "currencyCode": {
+            "type": "string",
+            "description": "买入币种（ISO 4217）",
+            "example": "USD"
+          },
+          "baseCurrency": {
+            "type": "string",
+            "description": "当前组织本位币",
+            "example": "CNY"
+          },
+          "quantity": {
+            "type": "string",
+            "description": "到账外币数量（4 位）",
+            "example": "10000.0000"
+          },
+          "principalAmount": {
+            "type": "string",
+            "description": "本金金额（本位币，4 位）",
+            "example": "72480.0000"
+          },
+          "feeAmount": {
+            "type": "string",
+            "description": "手续费（本位币，4 位；null = 未知）",
+            "example": "42.0000",
+            "nullable": true
+          },
+          "totalCost": {
+            "type": "string",
+            "description": "交易总成本 = 本金 + 手续费（4 位；手续费未知时为 null）",
+            "example": "72522.0000",
+            "nullable": true
+          },
+          "feeKnown": {
+            "type": "boolean",
+            "description": "手续费是否明确",
+            "example": true
+          },
+          "exchangeRate": {
+            "type": "string",
+            "description": "汇率（1 外币 = X 本位币，8 位）",
+            "example": "7.24800000"
+          },
+          "unitCost": {
+            "type": "string",
+            "description": "单位成本（10 位）",
+            "example": "7.2522000000"
+          },
+          "planId": {
+            "type": "string",
+            "description": "关联计划 ID（可空）",
+            "example": "cmb1...",
+            "nullable": true
+          },
+          "planName": {
+            "type": "string",
+            "description": "关联计划名称（可空）",
+            "example": "学费计划",
+            "nullable": true
+          },
+          "transactedAt": {
+            "type": "string",
+            "description": "交易日期（ISO 8601 UTC）",
+            "example": "2026-09-20T00:00:00.000Z"
+          },
+          "balanceBefore": {
+            "type": "string",
+            "description": "记入前组织账户余额（4 位）",
+            "example": "5000.0000"
+          },
+          "balanceAfter": {
+            "type": "string",
+            "description": "记入后组织账户余额（4 位）",
+            "example": "15000.0000"
+          }
+        },
+        "required": [
+          "currencyCode",
+          "baseCurrency",
+          "quantity",
+          "principalAmount",
+          "feeAmount",
+          "totalCost",
+          "feeKnown",
+          "exchangeRate",
+          "unitCost",
+          "planId",
+          "planName",
+          "transactedAt",
+          "balanceBefore",
+          "balanceAfter"
+        ]
+      },
+      "UsagePreviewLotSliceDto": {
+        "type": "object",
+        "properties": {
+          "lotId": {
+            "type": "string",
+            "description": "成本批次 ID"
+          },
+          "sourceType": {
+            "type": "string",
+            "description": "批次来源类型",
+            "enum": [
+              "INITIAL",
+              "PURCHASE"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "description": "来源记录 ID"
+          },
+          "acquiredAt": {
+            "type": "string",
+            "description": "批次取得时间（ISO 8601）"
+          },
+          "unitCost": {
+            "type": "string",
+            "description": "批次单位成本（10 位）"
+          },
+          "remainingBefore": {
+            "type": "string",
+            "description": "扣减前批次剩余数量（4 位）"
+          },
+          "quantity": {
+            "type": "string",
+            "description": "本次拟使用数量（4 位）"
+          },
+          "remainingAfter": {
+            "type": "string",
+            "description": "扣减后批次剩余数量（4 位）"
+          },
+          "cost": {
+            "type": "string",
+            "description": "本批拟分摊成本（4 位）"
+          },
+          "feeUnknown": {
+            "type": "boolean",
+            "description": "该批次买入时手续费是否未知（未知时成本为最低估计）"
+          }
+        },
+        "required": [
+          "lotId",
+          "sourceType",
+          "sourceId",
+          "acquiredAt",
+          "unitCost",
+          "remainingBefore",
+          "quantity",
+          "remainingAfter",
+          "cost",
+          "feeUnknown"
+        ]
+      },
+      "UsagePreviewDto": {
+        "type": "object",
+        "properties": {
+          "planId": {
+            "type": "string",
+            "description": "计划 ID"
+          },
+          "planName": {
+            "type": "string",
+            "description": "计划名称（可空）",
+            "nullable": true
+          },
+          "currencyCode": {
+            "type": "string",
+            "description": "币种（ISO 4217）"
+          },
+          "baseCurrency": {
+            "type": "string",
+            "description": "当前组织本位币"
+          },
+          "amount": {
+            "type": "string",
+            "description": "本次使用外币金额（4 位）"
+          },
+          "usedAt": {
+            "type": "string",
+            "description": "使用日期（ISO 8601 UTC）"
+          },
+          "remark": {
+            "type": "string",
+            "description": "备注（可空）",
+            "nullable": true
+          },
+          "totalCost": {
+            "type": "string",
+            "description": "FIFO 拟分摊合计成本（本位币，4 位）"
+          },
+          "hasUnknownFee": {
+            "type": "boolean",
+            "description": "是否命中手续费未知批次（为 true 时应提示最低估计）"
+          },
+          "slices": {
+            "description": "FIFO 逐批扣减明细",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsagePreviewLotSliceDto"
+            }
+          },
+          "accountBalanceBefore": {
+            "type": "string",
+            "description": "记入前组织账户余额（4 位）"
+          },
+          "accountBalanceAfter": {
+            "type": "string",
+            "description": "记入后组织账户余额（4 位）"
+          },
+          "planBefore": {
+            "description": "记入前计划资金面快照",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanFundSummaryDto"
+              }
+            ]
+          },
+          "planAfter": {
+            "description": "记入后计划资金面快照",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanFundSummaryDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "planId",
+          "planName",
+          "currencyCode",
+          "baseCurrency",
+          "amount",
+          "usedAt",
+          "remark",
+          "totalCost",
+          "hasUnknownFee",
+          "slices",
+          "accountBalanceBefore",
+          "accountBalanceAfter",
+          "planBefore",
+          "planAfter"
         ]
       },
       "ListConversationsQueryDto": {
