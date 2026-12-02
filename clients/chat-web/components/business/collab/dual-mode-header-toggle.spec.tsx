@@ -27,7 +27,7 @@ vi.mock("@/lib/stores/chat-store", () => ({
 		selector: (state: {
 			lastLedgerPath: string;
 			lastLedgerPathOrgId: string | null;
-			setLastLedgerPath: (p: string, orgId?: string | null) => void;
+			setLastLedgerPath: (p: string, orgId: string | null) => void;
 		}) => unknown,
 	) =>
 		selector({

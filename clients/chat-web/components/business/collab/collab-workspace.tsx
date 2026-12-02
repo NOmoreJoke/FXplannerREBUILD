@@ -75,11 +75,7 @@ export function CollabWorkspace() {
 
 	const [mobilePane, setMobilePane] = useState<"chat" | "stage">("chat");
 	const [contextDismissed, setContextDismissed] = useState(false);
-	const [lastSentPromptByConv, setLastSentPromptByConv] = useState<
-		Record<string, string>
-	>({});
-	const promptBucketKey = chat.activeId ?? "__new__";
-	const lastSentPrompt = lastSentPromptByConv[promptBucketKey] ?? null;
+	const lastSentPrompt = chat.lastSentPrompt ?? null;
 
 	const isAiUnavailable = isAiServiceUnavailableError(conversations.error);
 	const aiUnavailableCode =
@@ -130,10 +126,6 @@ export function CollabWorkspace() {
 	const useUrlContext = !contextDismissed && collabContext.pageContextType !== null;
 
 	const handleSend = (content: string) => {
-		setLastSentPromptByConv((prev) => ({
-			...prev,
-			[promptBucketKey]: content,
-		}));
 		void chat.send(
 			content,
 			useUrlContext

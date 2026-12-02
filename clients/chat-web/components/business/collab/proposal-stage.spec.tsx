@@ -10,13 +10,27 @@ const {
 	dismissMutateAsyncMock,
 	batchDismissMutateAsyncMock,
 	recomputeMutateAsyncMock,
+	previewEditMock,
 } = vi.hoisted(() => ({
 	useOrganizationCapabilitiesMock: vi.fn(),
 	confirmMutateAsyncMock: vi.fn(),
 	dismissMutateAsyncMock: vi.fn(),
 	batchDismissMutateAsyncMock: vi.fn(),
 	recomputeMutateAsyncMock: vi.fn(),
+	previewEditMock: vi.fn(),
 }));
+
+vi.mock("@/lib/api/proposals", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("@/lib/api/proposals")>();
+	return {
+		...actual,
+		proposalsApi: {
+			...actual.proposalsApi,
+			previewEdit: previewEditMock,
+		},
+	};
+});
 
 vi.mock("@/lib/hooks/use-organization-capabilities", () => ({
 	useOrganizationCapabilities: useOrganizationCapabilitiesMock,
@@ -272,6 +286,124 @@ describe("ProposalStage（B1 队列条件显示与全 11 态验证）", () => {
 		expect(screen.getByTestId("proposal-diff-panel").textContent).toContain(
 			"已分配外币",
 		);
+		const confirmBtn = screen.getByTestId(
+			"proposal-confirm-button",
+		) as HTMLButtonElement;
+		expect(confirmBtn.disabled).toBe(true);
+		fireEvent.click(screen.getByTestId("proposal-stale-ack-checkbox"));
+		expect(confirmBtn.disabled).toBe(false);
+	});
+
+	it("PLAN_ADJUST 存在未保存微调时触发 409 STALE 会自动重跑预览，勾选核对后恢复可提交", async () => {
+		const adjustProposal = buildProposal({
+			id: "p-adj-1",
+			kind: "PLAN_ADJUST",
+			status: "PENDING",
+			inputPayload: {
+				planId: "plan-1",
+				newTargetAmount: "1500.0000",
+			} as unknown as Record<string, never>,
+			previewSnapshot: {
+				kind: "PLAN_ADJUST",
+				planId: "plan-1",
+				planName: "学费计划",
+				targetCurrency: "USD",
+				expectUseDate: "2027-02-01T00:00:00.000Z",
+				planStatus: "ACTIVE",
+				adjustPreview: {
+					reopen: false,
+					before: {
+						targetAmount: "1500.0000",
+						allocAmount: "500.0000",
+						usedAmount: "0.0000",
+						pacePreference: "balanced",
+						prepLeadDays: 3,
+					},
+					after: {
+						targetAmount: "1500.0000",
+						allocAmount: "500.0000",
+						usedAmount: "0.0000",
+						pacePreference: "balanced",
+						prepLeadDays: 3,
+					},
+					impact: {
+						releasedAmount: "0.0000",
+						newGap: "1000.0000",
+						newSchedule: [],
+					},
+					caps: {
+						limit: "2000.0000",
+						unallocatedBalance: "1000.0000",
+					},
+					newLatestPrepDate: "2027-01-29T00:00:00.000Z",
+				},
+			} as unknown as Record<string, never>,
+		});
+
+		previewEditMock.mockResolvedValue({
+			proposalId: "p-adj-1",
+			kind: "PLAN_ADJUST",
+			inputPayload: { planId: "plan-1", newTargetAmount: "1800" },
+			previewSnapshot: adjustProposal.previewSnapshot,
+			baseRevisions: { USD: "2" },
+			fieldDiff: {},
+			previewDiff: [],
+		});
+		confirmMutateAsyncMock.mockRejectedValueOnce(
+			new ApiError("账本刚刚更新", 409, "PROPOSAL_STALE", {
+				code: "PROPOSAL_STALE",
+				message: "账本刚刚更新",
+				data: {
+					reason: "LEDGER_DRIFT",
+					diff: [
+						{
+							field: "impact.newGap",
+							label: "调整后资金缺口",
+							before: "1300.0000",
+							after: "1200.0000",
+						},
+					],
+					refreshedPreview: adjustProposal.previewSnapshot,
+					baseRevisions: { USD: "2" },
+				},
+			}),
+		);
+
+		render(
+			<ProposalStage
+				proposals={[adjustProposal]}
+				selectedProposalId="p-adj-1"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={null}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+
+		// 修改目标金额触发第一轮防抖预览
+		fireEvent.change(screen.getByTestId("proposal-input-target-amount"), {
+			target: { value: "1800" },
+		});
+		await vi.waitFor(
+			() => {
+				expect(previewEditMock).toHaveBeenCalledTimes(1);
+			},
+			{ timeout: 1500 },
+		);
+
+		// 点确认收到 409 STALE → resetPreview + triggerRefresh 自动发出第 2 次 preview
+		fireEvent.click(screen.getByTestId("proposal-confirm-button"));
+		await vi.waitFor(
+			() => {
+				expect(previewEditMock).toHaveBeenCalledTimes(2);
+			},
+			{ timeout: 1500 },
+		);
+
 		const confirmBtn = screen.getByTestId(
 			"proposal-confirm-button",
 		) as HTMLButtonElement;

@@ -125,6 +125,7 @@ export function useChat() {
 	const setError = useChatStore((s) => s.setError);
 	const setNewChatError = useChatStore((s) => s.setNewChatError);
 	const setPendingUserContent = useChatStore((s) => s.setPendingUserContent);
+	const setLastSentPrompt = useChatStore((s) => s.setLastSentPrompt);
 
 	// 当前视图的运行时状态（原始值选择器，引用稳定）
 	const streamText = useChatStore((s) =>
@@ -159,6 +160,11 @@ export function useChat() {
 	);
 	const anyStreaming = useChatStore(selectAnyStreaming);
 	const pendingUserContent = useChatStore((s) => s.pendingUserContent);
+	const lastSentPrompt = useChatStore((s) =>
+		activeId !== null
+			? (s.lastSentPrompts[activeId] ?? null)
+			: s.newChatLastSentPrompt,
+	);
 
 	// 当前会话消息（enabled 随 activeId 翻转；删除后缓存已 remove，重进重拉）
 	// ToB W20：组织未选中不发请求（会话按 (userId, organizationId) 隔离）
@@ -202,7 +208,8 @@ export function useChat() {
 			const contextChanged = (): boolean =>
 				useOrganizationStore.getState().activeOrganizationId !== sendOrgId;
 
-			// 1. 乐观插入用户消息（新建挂 pending；追问写消息缓存）
+			// 1. 乐观插入用户消息（新建挂 pending；追问写消息缓存）与重试文案记录
+			setLastSentPrompt(conversationId, content);
 			if (isNew) {
 				setPendingUserContent(content);
 				setNewChatError(null);
@@ -457,6 +464,7 @@ export function useChat() {
 			setError,
 			setNewChatError,
 			setPendingUserContent,
+			setLastSentPrompt,
 		],
 	);
 
@@ -511,6 +519,8 @@ export function useChat() {
 		activeToolName,
 		/** 当前视图最近一次发送错误 */
 		error,
+		/** 当前视图最近一次发送文本（按会话分桶，新建晋升自动迁移） */
+		lastSentPrompt,
 		/** 发送状态机（当前视图） */
 		status,
 		/** 任意流进行中（输入框禁用 / 防重发） */

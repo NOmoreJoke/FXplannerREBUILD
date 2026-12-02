@@ -60,6 +60,9 @@ interface ChatStore {
 	newChatError: string | null;
 	/** 新建会话场景的乐观用户消息（meta 帧转正前挂空态视图，防「发送无反馈」） */
 	pendingUserContent: string | null;
+	/** 各会话最近一次发送的用户消息（按会话隔离，供检视台错误重试；新建会话晋升时自动迁移） */
+	lastSentPrompts: Record<string, string>;
+	newChatLastSentPrompt: string | null;
 	/** 已选白名单模型 key；null = 未选择（发消息不传 modelKey，走服务端默认回退）。
 	 * 唯一持久化字段（persist partialize） */
 	selectedModel: string | null;
@@ -81,11 +84,12 @@ interface ChatStore {
 		verification: ZhiheVerification | null,
 	) => void;
 	setSelectedProposalId: (id: string | null) => void;
-	setLastLedgerPath: (path: string, orgId?: string | null) => void;
+	setLastLedgerPath: (path: string, orgId: string | null) => void;
 	setToolActive: (id: string, active: boolean, toolName?: string) => void;
 	setError: (id: string, message: string | null) => void;
 	setNewChatError: (message: string | null) => void;
 	setPendingUserContent: (content: string | null) => void;
+	setLastSentPrompt: (id: string | null, content: string | null) => void;
 	/** 选择模型；传 null 回退「跟随服务端默认」（白名单缩编自愈也走此入口） */
 	setSelectedModel: (key: string | null) => void;
 		/**
@@ -116,6 +120,8 @@ export const useChatStore = create<ChatStore>()(
 			errors: {},
 			newChatError: null,
 			pendingUserContent: null,
+			lastSentPrompts: {},
+			newChatLastSentPrompt: null,
 			selectedModel: null,
 
 			setActiveConversation: (id) =>
@@ -158,6 +164,15 @@ export const useChatStore = create<ChatStore>()(
 					streamingIds: state.streamingIds.includes(id)
 						? state.streamingIds
 						: [...state.streamingIds, id],
+					...(state.newChatLastSentPrompt !== null
+						? {
+								lastSentPrompts: {
+									...state.lastSentPrompts,
+									[id]: state.newChatLastSentPrompt,
+								},
+								newChatLastSentPrompt: null,
+							}
+						: {}),
 				})),
 
 			endStream: (id: string | null) =>
@@ -230,7 +245,7 @@ export const useChatStore = create<ChatStore>()(
 
 			setSelectedProposalId: (selectedProposalId) => set({ selectedProposalId }),
 
-			setLastLedgerPath: (lastLedgerPath, orgId = null) =>
+			setLastLedgerPath: (lastLedgerPath, orgId) =>
 				set({ lastLedgerPath, lastLedgerPathOrgId: orgId }),
 
 			setToolActive: (id, active, toolName) =>
@@ -262,6 +277,21 @@ export const useChatStore = create<ChatStore>()(
 
 			setPendingUserContent: (content) => set({ pendingUserContent: content }),
 
+			setLastSentPrompt: (id, content) =>
+				set((state) => {
+					if (id === null) {
+						return { newChatLastSentPrompt: content };
+					}
+					if (content === null) {
+						const next = { ...state.lastSentPrompts };
+						delete next[id];
+						return { lastSentPrompts: next };
+					}
+					return {
+						lastSentPrompts: { ...state.lastSentPrompts, [id]: content },
+					};
+				}),
+
 			setSelectedModel: (key) => set({ selectedModel: key }),
 
 			resetRuntime: () =>
@@ -283,6 +313,8 @@ export const useChatStore = create<ChatStore>()(
 					errors: {},
 					newChatError: null,
 					pendingUserContent: null,
+					lastSentPrompts: {},
+					newChatLastSentPrompt: null,
 				}),
 		}),
 		{

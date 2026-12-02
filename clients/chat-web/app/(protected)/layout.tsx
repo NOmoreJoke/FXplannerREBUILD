@@ -19,6 +19,7 @@ import { getToken } from "@/lib/auth/token";
 import { redirectToLogin } from "@/lib/auth/redirect-to-login";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { useLogoutAndRedirect } from "@/lib/query/hooks/use-auth";
+import { useTrackLedgerPath } from "@/hooks/use-track-ledger-path";
 import {
 	isOrglessRouteAllowed,
 	useOrganizationRouting,
@@ -95,6 +96,7 @@ export default function ProtectedLayout({
 	//   的跳转目的地就是它——0 组织 / 多组织未选 / 账号注销锁定的用户都必须进得来；
 	//   个人进度不随切换组织丢失，页内的组织进度分区自行按组织 key 重挂载。
 	const routing = useOrganizationRouting({ enabled: Boolean(user) });
+	useTrackLedgerPath(pathname);
 
 	if (!user) {
 		return <PageLoading />;

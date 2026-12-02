@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { BookOpen, Sparkles } from "lucide-react";
-import { useTrackLedgerPath } from "@/hooks/use-track-ledger-path";
 import { safeRedirectPath } from "@/lib/auth/safe-redirect-path";
 import { useActiveOrgId } from "@/lib/hooks/use-active-org";
 import { useProposalSummary } from "@/lib/hooks/use-proposals";
@@ -21,7 +20,6 @@ import { cn } from "@/lib/utils";
 export function DualModeHeaderToggle() {
 	const pathname = usePathname();
 	const activeOrgId = useActiveOrgId();
-	useTrackLedgerPath(pathname);
 
 	const lastLedgerPath = useChatStore((s) => s.lastLedgerPath);
 	const lastLedgerPathOrgId = useChatStore((s) => s.lastLedgerPathOrgId);

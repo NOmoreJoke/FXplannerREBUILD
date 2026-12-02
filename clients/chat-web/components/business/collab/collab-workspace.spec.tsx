@@ -12,16 +12,35 @@ const {
 	useChatMock,
 	canMock,
 	sendMock,
-} = vi.hoisted(() => ({
-	useConversationsMock: vi.fn(),
-	useModelsMock: vi.fn(),
-	useProposalListMock: vi.fn(),
-	useProposalSummaryMock: vi.fn(),
-	useSearchParamsMock: vi.fn(),
-	useChatMock: vi.fn(),
-	canMock: vi.fn(),
-	sendMock: vi.fn(),
-}));
+} = vi.hoisted(() => {
+	const dom = (
+		globalThis as { jsdom?: { window: Window & { localStorage?: Storage } } }
+	).jsdom;
+	const jsdomStorage = dom?.window?.localStorage;
+	if (jsdomStorage) {
+		for (const target of [globalThis, globalThis.window] as Array<
+			Record<string, unknown>
+		>) {
+			if (target && target.localStorage === undefined) {
+				Object.defineProperty(target, "localStorage", {
+					value: jsdomStorage,
+					configurable: true,
+					writable: true,
+				});
+			}
+		}
+	}
+	return {
+		useConversationsMock: vi.fn(),
+		useModelsMock: vi.fn(),
+		useProposalListMock: vi.fn(),
+		useProposalSummaryMock: vi.fn(),
+		useSearchParamsMock: vi.fn(),
+		useChatMock: vi.fn(),
+		canMock: vi.fn(),
+		sendMock: vi.fn(),
+	};
+});
 
 vi.mock("next/navigation", () => ({
 	useSearchParams: useSearchParamsMock,
@@ -99,6 +118,8 @@ vi.mock("@/lib/stores/chat-store", () => ({
 }));
 
 describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
+	const originalScrollIntoView = Element.prototype.scrollIntoView;
+
 	beforeEach(() => {
 		vi.clearAllMocks();
 		Element.prototype.scrollIntoView = vi.fn();
@@ -117,6 +138,7 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 			activeToolName: null,
 			anyStreaming: false,
 			error: null,
+			lastSentPrompt: null,
 			selectConversation: vi.fn(),
 			send: sendMock,
 			stop: vi.fn(),
@@ -143,6 +165,7 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 
 	afterEach(() => {
 		cleanup();
+		Element.prototype.scrollIntoView = originalScrollIntoView;
 	});
 
 	it("保留全部既有 chat-* testid，渲染上下文返回链，并将上下文透传给 chat.send", () => {
@@ -280,10 +303,23 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 		// m-stage1 被 Stage 1 预演单接管，因此全页只有 m-r2-only 渲染 1 张 PlanDraftCard
 		expect(screen.getAllByTestId("plan-draft-card")).toHaveLength(1);
 
-		// 在 conv-1 发送一条消息记录重试文案
-		const input = screen.getByTestId("chat-input") as HTMLTextAreaElement;
-		fireEvent.change(input, { target: { value: "conv-1 问题" } });
-		fireEvent.click(screen.getByTestId("chat-send"));
+		// 在 conv-1 报错态且无活跃/选中提案时存在重试按钮且可重发原问题
+		useChatMock.mockReturnValue({
+			...baseChat,
+			activeId: "conv-1",
+			messages: [],
+			error: "上游超时",
+			lastSentPrompt: "conv-1 问题",
+		});
+		useProposalListMock.mockReturnValue({ data: { items: [] } });
+		rerender(<CollabWorkspace />);
+		const retryBtn = screen.getByTestId("proposal-stage-error-retry");
+		expect(retryBtn).toBeTruthy();
+		fireEvent.click(retryBtn);
+		expect(sendMock).toHaveBeenCalledWith(
+			"conv-1 问题",
+			expect.anything(),
+		);
 
 		// 切到 conv-2 且处于报错态时，不应出现来自 conv-1 的重试按钮
 		useChatMock.mockReturnValue({
@@ -291,11 +327,28 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 			activeId: "conv-2",
 			messages: [],
 			error: "上游超时",
+			lastSentPrompt: null,
 		});
 		useProposalListMock.mockReturnValue({ data: { items: [] } });
 		rerender(<CollabWorkspace />);
 
 		expect(screen.queryByTestId("proposal-stage-error-retry")).toBeNull();
+	});
+
+	it("新建会话晋升（null -> real convId）时 chatStore 自动迁移 lastSentPrompt", async () => {
+		const actualStore = await vi.importActual<
+			typeof import("@/lib/stores/chat-store")
+		>("@/lib/stores/chat-store");
+		const store = actualStore.useChatStore;
+		store.getState().resetRuntime();
+		store.getState().setLastSentPrompt(null, "帮我换 500 美元");
+		expect(store.getState().newChatLastSentPrompt).toBe("帮我换 500 美元");
+
+		store.getState().promoteStream("conv-promoted");
+		expect(store.getState().newChatLastSentPrompt).toBeNull();
+		expect(store.getState().lastSentPrompts["conv-promoted"]).toBe(
+			"帮我换 500 美元",
+		);
 	});
 
 	it("VIEWER 等无 agent.draft 权限角色保留「组织只读工具已就绪（无草稿保存权限）」状态文案", () => {

@@ -437,6 +437,9 @@ export function ProposalCard({
 			const stale = extractProposalStaleData(error);
 			if (stale) {
 				resetPreview();
+				if (hasEdits) {
+					triggerRefresh();
+				}
 				onStaleDetected?.(proposal.id, stale);
 				setAcknowledgedStale(false);
 				setActionError(
