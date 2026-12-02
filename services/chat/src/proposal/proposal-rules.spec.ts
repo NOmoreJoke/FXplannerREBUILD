@@ -11,6 +11,7 @@ import {
 	computePreviewDiff,
 	evaluateProposalExpiry,
 	isActiveProposalStatus,
+	isImplementedProposalKind,
 	isProposalKind,
 	isStage1ProposalKind,
 	isTerminalProposalStatus,
@@ -39,8 +40,10 @@ describe("proposal-rules", () => {
 	it("类型识别与权限映射准确", () => {
 		for (const kind of PROPOSAL_KINDS) {
 			expect(isProposalKind(kind)).toBe(true);
+			expect(isImplementedProposalKind(kind)).toBe(true);
 		}
 		expect(isProposalKind("OTHER")).toBe(false);
+		expect(isImplementedProposalKind("OTHER")).toBe(false);
 		expect(isStage1ProposalKind("PLAN_CREATE")).toBe(true);
 		expect(isStage1ProposalKind("PLAN_ADJUST")).toBe(true);
 		expect(isStage1ProposalKind("TX_BUY")).toBe(false);
@@ -89,6 +92,14 @@ describe("proposal-rules", () => {
 		);
 		expect(buildSupersedeKey(null, "PLAN_CREATE")).toBeNull();
 		expect(buildSupersedeKey("   ", "PLAN_ADJUST", "p1")).toBeNull();
+		// W45 P1-4：TX_BUY 须带逐笔区分量才生成 supersedeKey；不传则返回 null 以免同会话多笔买入互相静默作废
+		expect(buildSupersedeKey("conv-1", "TX_BUY")).toBeNull();
+		expect(buildSupersedeKey("conv-1", "TX_BUY", "USD:100.00:710.00")).toBe(
+			"conv:conv-1:TX_BUY:USD:100.00:710.00",
+		);
+		expect(buildSupersedeKey("conv-1", "TX_BUY", "USD:100.00:710.00")).not.toBe(
+			buildSupersedeKey("conv-1", "TX_BUY", "EUR:50.00:400.00"),
+		);
 	});
 
 	it("evaluateProposalExpiry 严格边界：expiresAt 与 quoteTtlMs", () => {
@@ -223,6 +234,32 @@ describe("proposal-rules", () => {
 			"caps.allocatableBalance",
 			"caps.maxAllocatable",
 		]);
+
+		// W45 P2-6：CORRECTION_APPLY 的 impacts.warnings 变化须被 computePreviewDiff 捕获
+		const corrWarnDiff = computePreviewDiff(
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "tx-1",
+				diff: [],
+				impacts: { balances: [], allocations: [], costs: [], warnings: [] },
+				blockers: [],
+			},
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "tx-1",
+				diff: [],
+				impacts: {
+					balances: [],
+					allocations: [],
+					costs: [],
+					warnings: ["存在未知手续费批次，使用成本为最低估计"],
+				},
+				blockers: [],
+			},
+		);
+		expect(corrWarnDiff.map((d) => d.field)).toEqual(["impacts.warnings"]);
 	});
 
 	it("property (N-13): computeFieldDiff 与 computePreviewDiff 满足自反零差与不可变对称不变量", () => {
@@ -264,5 +301,110 @@ describe("proposal-rules", () => {
 			),
 			{ numRuns: 100 },
 		);
+	});
+
+	it("Stage 2 W45：TX_BUY / USAGE_RECORD / CORRECTION_APPLY 的 supersedeKey、fieldDiff 与 previewDiff", () => {
+		expect(buildSupersedeKey("c1", "TX_BUY")).toBeNull();
+		expect(buildSupersedeKey("c1", "TX_BUY", "USD:100.00:710.00")).toBe(
+			"conv:c1:TX_BUY:USD:100.00:710.00",
+		);
+		expect(buildSupersedeKey("c1", "USAGE_RECORD", "plan-9")).toBe(
+			"conv:c1:USAGE_RECORD:plan-9",
+		);
+		expect(buildSupersedeKey("c1", "CORRECTION_APPLY", "tx-7")).toBe(
+			"conv:c1:CORRECTION_APPLY:tx-7",
+		);
+
+		// feeAmount "0" 与 null 严格区分；changes 键序不影响等价比较
+		expect(
+			computeFieldDiff(
+				{ feeAmount: null, changes: { a: "1", b: "2" } },
+				{ feeAmount: "0", changes: { b: "2", a: "1" } },
+			),
+		).toEqual({
+			feeAmount: { before: null, after: "0" },
+		});
+
+		const txDiff = computePreviewDiff(
+			{
+				kind: "TX_BUY",
+				currencyCode: "JPY",
+				quantity: "100000.0000",
+				principalAmount: "4800.0000",
+				feeAmount: null,
+				totalCost: null,
+				exchangeRate: "0.04800000",
+				unitCost: "0.0480000000",
+				planId: null,
+				balanceBefore: "0.0000",
+				balanceAfter: "100000.0000",
+			},
+			{
+				kind: "TX_BUY",
+				currencyCode: "JPY",
+				quantity: "100000.0000",
+				principalAmount: "4800.0000",
+				feeAmount: null,
+				totalCost: null,
+				exchangeRate: "0.04800000",
+				unitCost: "0.0480000000",
+				planId: null,
+				balanceBefore: "50000.0000",
+				balanceAfter: "150000.0000",
+			},
+		);
+		expect(txDiff.map((d) => d.field)).toEqual(["balanceBefore", "balanceAfter"]);
+
+		const usageDiff = computePreviewDiff(
+			{
+				kind: "USAGE_RECORD",
+				planId: "p1",
+				currencyCode: "USD",
+				amount: "100.0000",
+				totalCost: "710.0000",
+				hasUnknownFee: false,
+				accountBalanceBefore: "500.0000",
+				accountBalanceAfter: "400.0000",
+				planAfter: { remainingAllocation: "200.0000", gap: "0.0000" },
+				slices: [{ lotId: "l1", quantity: "100.0000", cost: "710.0000", feeUnknown: false }],
+			},
+			{
+				kind: "USAGE_RECORD",
+				planId: "p1",
+				currencyCode: "USD",
+				amount: "100.0000",
+				totalCost: "725.0000",
+				hasUnknownFee: true,
+				accountBalanceBefore: "500.0000",
+				accountBalanceAfter: "400.0000",
+				planAfter: { remainingAllocation: "200.0000", gap: "0.0000" },
+				slices: [{ lotId: "l2", quantity: "100.0000", cost: "725.0000", feeUnknown: true }],
+			},
+		);
+		expect(usageDiff.map((d) => d.field)).toEqual([
+			"totalCost",
+			"hasUnknownFee",
+			"slices",
+		]);
+
+		const corrDiff = computePreviewDiff(
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "t1",
+				diff: [{ field: "feeAmount", before: null, after: "10.0000" }],
+				impacts: { balances: [{ currencyCode: "USD", before: "100.0000", after: "100.0000" }], allocations: [], costs: [] },
+				blockers: [],
+			},
+			{
+				kind: "CORRECTION_APPLY",
+				targetType: "TRANSACTION",
+				targetId: "t1",
+				diff: [{ field: "feeAmount", before: null, after: "10.0000" }],
+				impacts: { balances: [{ currencyCode: "USD", before: "200.0000", after: "200.0000" }], allocations: [], costs: [] },
+				blockers: [],
+			},
+		);
+		expect(corrDiff.map((d) => d.field)).toEqual(["impacts.balances"]);
 	});
 });

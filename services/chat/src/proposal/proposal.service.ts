@@ -1,3 +1,10 @@
+import {
+	finalAmountOf,
+	getCurrency,
+	impliedRate,
+	receivedAmountOf,
+	roundRateTo8,
+} from "@fxplanner-new/money";
 import { HttpException, Inject, Injectable, Logger } from "@nestjs/common";
 import { type AgentProposal, Prisma } from "@prisma/client";
 import {
@@ -13,6 +20,15 @@ import type {
 import { orgWhere } from "../authorization/organization-scope";
 import { can } from "../authorization/permission-policy";
 import { env } from "../config/env";
+import {
+	CorrectionService,
+	CorrectionTargetNotFoundException,
+} from "../correction/correction.service";
+import type {
+	CorrectionApplyResultDto,
+	CorrectionRequestDto,
+	CorrectionTargetTypeValue,
+} from "../correction/dto/correction.dto";
 import { OnboardingNotCompletedException } from "../onboarding/onboarding.service";
 import { lockOrganizationForActor } from "../organization/default-organization";
 import { resolveOrganizationPreferences } from "../organization/organization-preferences";
@@ -33,9 +49,22 @@ import {
 import {
 	lockOrgLedgerAccounts,
 	lockOrgPlanAccount,
+	lockOrgPlanRow,
 } from "../prisma/ledger-write-lock";
 import { PrismaService } from "../prisma/prisma.service";
 import { QUOTE_TTL_MS } from "../rate/rate.constants";
+import { RateService } from "../rate/rate.service";
+import type {
+	CreateTransactionDto,
+	TransactionDto,
+} from "../transaction/dto/transaction.dto";
+import { TransactionService } from "../transaction/transaction.service";
+import type { CreateUsageDto, CreateUsageRespDto } from "../usage/dto/usage.dto";
+import {
+	UsagePlanInvalidTransitionException,
+	UsagePlanNotFoundException,
+	UsageService,
+} from "../usage/usage.service";
 import type {
 	BatchDismissResultDto,
 	ConfirmProposalDto,
@@ -62,17 +91,18 @@ import {
 	computePreviewDiff,
 	evaluateProposalExpiry,
 	isActiveProposalStatus,
+	isImplementedProposalKind,
 	isProposalKind,
-	isStage1ProposalKind,
 	normalizeRevisionsMap,
 	requiredPermissionForKind,
+	type ImplementedProposalKind,
+	type ProposalKind,
 	type ProposalPreviewDiffItem,
 	type ProposalStaleReason,
-	type Stage1ProposalKind,
 } from "./proposal-rules";
 
 export interface CreatePendingProposalInput {
-	kind: Stage1ProposalKind;
+	kind: ProposalKind;
 	conversationId?: string | null;
 	messageId?: string | null;
 	agentRunId?: string | null;
@@ -81,9 +111,19 @@ export interface CreatePendingProposalInput {
 	quoteAt?: Date | null;
 }
 
-type ProposalReadDb = Pick<
+type ProposalSnapshotDb = Pick<
 	Prisma.TransactionClient,
-	"agentProposal" | "ledgerRevision" | "plan"
+	| "agentProposal"
+	| "ledgerRevision"
+	| "plan"
+	| "planAllocation"
+	| "account"
+	| "transaction"
+	| "usageRecord"
+	| "usageLotAllocation"
+	| "initialHolding"
+	| "organizationSettings"
+	| "$queryRaw"
 >;
 
 type ConfirmTxOutcome =
@@ -102,23 +142,70 @@ type ConfirmTxOutcome =
 			proposal: ProposalViewDto;
 			committedPlan: PlanDto | null;
 			committedPlanDetail: PlanDetailDto | null;
+			committedTransaction: TransactionDto | null;
+			committedUsage: CreateUsageRespDto | null;
+			committedCorrection: CorrectionApplyResultDto | null;
 			revisionRefreshed: boolean;
 	  };
 
-function isTargetPlanGoneOrClosedError(error: unknown): boolean {
-	if (
-		error instanceof PlanNotFoundException ||
-		error instanceof PlanInvalidTransitionException
-	) {
-		return true;
+function resolveTargetInvalidatedReason(
+	kind: ProposalKind,
+	error: unknown,
+): string | null {
+	const code =
+		error instanceof HttpException
+			? asRecord(error.getResponse()).code
+			: undefined;
+
+	if (kind === "PLAN_ADJUST") {
+		if (error instanceof PlanNotFoundException || code === "PLAN_NOT_FOUND") {
+			return "原计划已不存在，本预演单已自动收起，账本没有任何额外变动";
+		}
+		if (
+			error instanceof PlanInvalidTransitionException ||
+			code === "PLAN_INVALID_TRANSITION"
+		) {
+			return "原计划状态已变更（例如已取消或不可再调整），本预演单已自动收起，账本没有任何额外变动";
+		}
 	}
-	if (error instanceof HttpException) {
-		const res = asRecord(error.getResponse());
-		return (
-			res.code === "PLAN_NOT_FOUND" || res.code === "PLAN_INVALID_TRANSITION"
-		);
+	if (kind === "USAGE_RECORD") {
+		if (
+			error instanceof UsagePlanNotFoundException ||
+			code === "PLAN_NOT_FOUND"
+		) {
+			return "原计划已不存在，本预演单已自动收起，账本没有任何额外变动";
+		}
+		if (
+			error instanceof UsagePlanInvalidTransitionException ||
+			code === "PLAN_INVALID_TRANSITION"
+		) {
+			return "原计划已取消或已完成，不可再记录使用，本预演单已自动收起，账本没有任何额外变动";
+		}
 	}
-	return false;
+	if (kind === "TX_BUY") {
+		if (code === "PLAN_NOT_FOUND") {
+			return "关联计划已不存在，本预演单已自动收起，账本没有任何额外变动";
+		}
+	}
+	if (kind === "CORRECTION_APPLY") {
+		if (
+			error instanceof CorrectionTargetNotFoundException ||
+			code === "CORRECTION_TARGET_NOT_FOUND"
+		) {
+			return "原更正目标记录已不存在，本预演单已自动收起，账本没有任何额外变动";
+		}
+	}
+	return null;
+}
+
+function isCorrectionTargetOrQuoteConflict(error: unknown): boolean {
+	if (!(error instanceof HttpException)) {
+		return false;
+	}
+	const code = asRecord(error.getResponse()).code;
+	return (
+		code === "CORRECTION_TARGET_CHANGED" || code === "CORRECTION_QUOTE_CHANGED"
+	);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -242,6 +329,12 @@ export class ProposalService {
 		@Inject(PrismaService) private readonly prisma: PrismaService,
 		@Inject(AuditService) private readonly auditService: AuditService,
 		@Inject(PlanService) private readonly planService: PlanService,
+		@Inject(TransactionService)
+		private readonly transactionService: TransactionService,
+		@Inject(UsageService) private readonly usageService: UsageService,
+		@Inject(CorrectionService)
+		private readonly correctionService: CorrectionService,
+		@Inject(RateService) private readonly rateService: RateService,
 	) {}
 
 	/** 读取组织内指定币种的最新账本修订号映射（缺省 "0"） */
@@ -281,7 +374,7 @@ export class ProposalService {
 		params: CreatePendingProposalInput,
 		requestId: string | null = null,
 	): Promise<ProposalViewDto> {
-		if (!isStage1ProposalKind(params.kind)) {
+		if (!isImplementedProposalKind(params.kind)) {
 			throw new ProposalUnsupportedKindException(params.kind);
 		}
 		const requiredPerm = requiredPermissionForKind(params.kind);
@@ -290,6 +383,41 @@ export class ProposalService {
 		const now = new Date();
 		const ttlHours = env.AGENT_PROPOSAL_TTL_HOURS;
 		const activeLimit = env.AGENT_PROPOSAL_ACTIVE_LIMIT;
+
+		// W45 P1-1 / P1-5：所有外网取价（TX_BUY 参考价校验、初始持仓改币种历史回补）均在开启 Postgres 事务与拿锁前执行
+		const canPrecheck =
+			can(actor.role, "agent.draft") && can(actor.role, requiredPerm);
+		let verifiedTxBuyQuote: Awaited<
+			ReturnType<ProposalService["resolveReferenceRateForTxBuy"]>
+		> | null = null;
+		if (
+			params.kind === "TX_BUY" &&
+			params.quoteAt !== null &&
+			params.quoteAt !== undefined &&
+			canPrecheck
+		) {
+			const rawCurrency =
+				typeof params.inputPayload.currencyCode === "string"
+					? params.inputPayload.currencyCode.trim().toUpperCase()
+					: "";
+			const rawQty =
+				typeof params.inputPayload.quantity === "string"
+					? params.inputPayload.quantity.trim()
+					: "";
+			if (
+				rawCurrency.length > 0 &&
+				/^\d+(\.\d+)?$/.test(rawQty) &&
+				Number(rawQty) > 0
+			) {
+				verifiedTxBuyQuote = await this.resolveReferenceRateForTxBuy(
+					actor,
+					rawCurrency,
+					rawQty,
+				);
+			}
+		} else if (params.kind === "CORRECTION_APPLY" && canPrecheck) {
+			await this.warmCorrectionQuoteOutsideTx(actor, params.inputPayload);
+		}
 
 		try {
 			return await this.prisma.$transaction(async (tx) => {
@@ -335,23 +463,45 @@ export class ProposalService {
 					}
 				}
 
-				// I-4：严禁由 Agent 工具入参预置人类确认/乐观锁时间戳字段
+				// I-4：严禁由 Agent 工具入参预置人类确认/乐观锁时间戳/版本字段
 				const sanitizedInput: Record<string, unknown> = {
 					...params.inputPayload,
+					...(verifiedTxBuyQuote
+						? {
+								exchangeRate: verifiedTxBuyQuote.exchangeRate,
+								principalAmount: verifiedTxBuyQuote.principalAmount,
+								quantity: verifiedTxBuyQuote.quantity,
+							}
+						: {}),
 				};
 				delete sanitizedInput.confirmReopen;
 				delete sanitizedInput.expectedUpdatedAt;
+				delete sanitizedInput.baseVersion;
+				delete sanitizedInput.baseUpdatedAt;
+				delete sanitizedInput.expectedUsageImpact;
+				delete sanitizedInput.previewQuoteKey;
 
+				const effectiveQuoteAt = verifiedTxBuyQuote
+					? verifiedTxBuyQuote.quoteAt
+					: (params.quoteAt ?? null);
 				const prepared = await this.buildProposalSnapshotInTx(tx, actor, {
 					kind: params.kind,
 					inputPayload: sanitizedInput,
 					defaultPrepPreference: preferences.prepPreference,
+					quoteAt: effectiveQuoteAt,
+					...(verifiedTxBuyQuote
+						? { existingSnapshot: verifiedTxBuyQuote.quoteMeta }
+						: {}),
 				});
 
 				const targetIdForKey =
-					params.kind === "PLAN_ADJUST"
+					params.kind === "PLAN_ADJUST" || params.kind === "USAGE_RECORD"
 						? String(prepared.normalizedInput.planId ?? "")
-						: null;
+						: params.kind === "CORRECTION_APPLY"
+							? String(prepared.normalizedInput.targetId ?? "")
+							: params.kind === "TX_BUY"
+								? `${String(prepared.normalizedInput.currencyCode ?? "")}:${String(prepared.normalizedInput.quantity ?? "")}:${String(prepared.normalizedInput.principalAmount ?? "")}`
+								: null;
 				const supersedeKey =
 					params.supersedeKey !== undefined
 						? params.supersedeKey
@@ -415,7 +565,8 @@ export class ProposalService {
 						previewSnapshot:
 							prepared.previewSnapshot as Prisma.InputJsonValue,
 						baseRevisions: prepared.baseRevisions as Prisma.InputJsonValue,
-						quoteAt: params.quoteAt ?? null,
+						targetVersion: prepared.targetVersion,
+						quoteAt: effectiveQuoteAt,
 						expiresAt,
 					},
 				});
@@ -543,7 +694,7 @@ export class ProposalService {
 		if (!row) {
 			throw new ProposalNotFoundException();
 		}
-		if (!isProposalKind(row.kind) || !isStage1ProposalKind(row.kind)) {
+		if (!isProposalKind(row.kind) || !isImplementedProposalKind(row.kind)) {
 			throw new ProposalUnsupportedKindException(row.kind);
 		}
 		const requiredPerm = requiredPermissionForKind(row.kind);
@@ -568,6 +719,9 @@ export class ProposalService {
 			originalInput,
 			inputPatch,
 		);
+		if (row.kind === "CORRECTION_APPLY") {
+			await this.warmCorrectionQuoteOutsideTx(actor, mergedInput);
+		}
 		const preferences = await resolveOrganizationPreferences(
 			this.prisma,
 			actor.organizationId,
@@ -581,6 +735,8 @@ export class ProposalService {
 			kind: row.kind,
 			inputPayload: mergedInput,
 			defaultPrepPreference: preferences.prepPreference,
+			quoteAt: row.quoteAt,
+			existingSnapshot: asRecord(row.previewSnapshot),
 		});
 
 		const fieldDiff = computeFieldDiff(originalInput, prepared.normalizedInput);
@@ -617,6 +773,36 @@ export class ProposalService {
 		let deniedRole: OrganizationRole = actor.role;
 		let deniedPermission: Permission = "agent.draft";
 
+		// W45 P1-1：若确认对象为 CORRECTION_APPLY，在进入持锁写事务之前预热初始持仓改币种报价
+		if (can(actor.role, "agent.draft") && can(actor.role, "correction.apply")) {
+			const preRow = await this.prisma.agentProposal.findFirst({
+				where: { id, ...orgWhere(actor), createdById: actor.userId },
+				select: { kind: true, status: true, inputPayload: true },
+			});
+			if (
+				preRow &&
+				preRow.kind === "CORRECTION_APPLY" &&
+				isActiveProposalStatus(preRow.status)
+			) {
+				const baseInput = asRecord(preRow.inputPayload);
+				let effectiveInputForWarm = baseInput;
+				try {
+					effectiveInputForWarm = dto.inputPayload
+						? this.mergeEditableInput(
+								preRow.kind,
+								baseInput,
+								dto.inputPayload,
+							)
+						: baseInput;
+				} catch (error) {
+					if (!(error instanceof ProposalInvalidParamsException)) {
+						throw error;
+					}
+				}
+				await this.warmCorrectionQuoteOutsideTx(actor, effectiveInputForWarm);
+			}
+		}
+
 		let outcome: ConfirmTxOutcome;
 		try {
 			outcome = await this.prisma.$transaction(async (tx) => {
@@ -644,7 +830,7 @@ export class ProposalService {
 				}
 				if (
 					!isProposalKind(proposal.kind) ||
-					!isStage1ProposalKind(proposal.kind)
+					!isImplementedProposalKind(proposal.kind)
 				) {
 					throw new ProposalUnsupportedKindException(proposal.kind);
 				}
@@ -718,6 +904,7 @@ export class ProposalService {
 					normalizedInput: Record<string, unknown>;
 					previewSnapshot: Record<string, unknown>;
 					baseRevisions: Record<string, string>;
+					targetVersion: number | null;
 					targetUpdatedChanged: boolean;
 					reopenTriggered: boolean;
 				};
@@ -727,15 +914,16 @@ export class ProposalService {
 						originalInput,
 						effectiveInput: effectiveRawInput,
 						defaultPrepPreference: preferences.prepPreference,
+						storedTargetVersion: proposal.targetVersion,
+						quoteAt: proposal.quoteAt,
+						existingSnapshot: asRecord(proposal.previewSnapshot),
 					});
 				} catch (error) {
-					if (isTargetPlanGoneOrClosedError(error)) {
-						const reason =
-							error instanceof PlanNotFoundException ||
-							(error instanceof HttpException &&
-								asRecord(error.getResponse()).code === "PLAN_NOT_FOUND")
-								? "原计划已不存在，本预演单已自动收起，账本没有任何额外变动"
-								: "原计划状态已变更（例如已取消或不可再调整），本预演单已自动收起，账本没有任何额外变动";
+					const invalidatedReason = resolveTargetInvalidatedReason(
+						proposal.kind,
+						error,
+					);
+					if (invalidatedReason) {
 						await tx.agentProposal.updateMany({
 							where: {
 								id: proposal.id,
@@ -744,7 +932,7 @@ export class ProposalService {
 							},
 							data: {
 								status: "INVALIDATED",
-								invalidReason: reason,
+								invalidReason: invalidatedReason,
 								resolvedAt: now,
 							},
 						});
@@ -758,9 +946,9 @@ export class ProposalService {
 							result: "SUCCESS",
 							requestId,
 							agentRunId: proposal.agentRunId,
-							detail: { proposalId: proposal.id, reason },
+							detail: { proposalId: proposal.id, reason: invalidatedReason },
 						});
-						return { outcome: "INVALIDATED", reason };
+						return { outcome: "INVALIDATED", reason: invalidatedReason };
 					}
 					throw error;
 				}
@@ -782,8 +970,10 @@ export class ProposalService {
 				);
 
 				if (proposal.status === "STALE") {
-					// 若已处于 STALE，须勾选确认；若期间账本再度变化导致输出再变，再次退回最新 diff
-					const snapshotDriftedAgain = revisionsChanged && previewDiff.length > 0;
+					// 若已处于 STALE，须勾选确认；若期间账本再度变化导致输出再变或目标版本变化，再次退回最新 diff
+					const snapshotDriftedAgain =
+						(revisionsChanged && previewDiff.length > 0) ||
+						prepared.targetUpdatedChanged;
 					if (dto.acknowledgedStale !== true || snapshotDriftedAgain) {
 						if (snapshotDriftedAgain || prepared.targetUpdatedChanged) {
 							await tx.agentProposal.updateMany({
@@ -799,6 +989,7 @@ export class ProposalService {
 										prepared.previewSnapshot as Prisma.InputJsonValue,
 									baseRevisions:
 										prepared.baseRevisions as Prisma.InputJsonValue,
+									targetVersion: prepared.targetVersion,
 								},
 							});
 						}
@@ -835,6 +1026,7 @@ export class ProposalService {
 									prepared.previewSnapshot as Prisma.InputJsonValue,
 								baseRevisions:
 									prepared.baseRevisions as Prisma.InputJsonValue,
+								targetVersion: prepared.targetVersion,
 							},
 						});
 						return {
@@ -857,6 +1049,10 @@ export class ProposalService {
 
 				let committedPlan: PlanDto | null = null;
 				let committedPlanDetail: PlanDetailDto | null = null;
+				let committedTransaction: TransactionDto | null = null;
+				let committedUsage: CreateUsageRespDto | null = null;
+				let committedCorrection: CorrectionApplyResultDto | null = null;
+				let committedTargetType: string;
 				let committedTargetId: string;
 
 				if (proposal.kind === "PLAN_CREATE") {
@@ -876,8 +1072,9 @@ export class ProposalService {
 							auditDetailExtra,
 						},
 					);
+					committedTargetType = "plan";
 					committedTargetId = committedPlan.id;
-				} else {
+				} else if (proposal.kind === "PLAN_ADJUST") {
 					const planId = readRequiredString(prepared.normalizedInput, "planId");
 					if (
 						prepared.reopenTriggered &&
@@ -905,7 +1102,106 @@ export class ProposalService {
 							auditDetailExtra,
 						},
 					);
+					committedTargetType = "plan";
 					committedTargetId = committedPlanDetail.id;
+				} else if (proposal.kind === "TX_BUY") {
+					const txDto = this.toCreateTransactionDto(prepared.normalizedInput);
+					committedTransaction = await this.transactionService.createInTx(
+						tx,
+						actor,
+						txDto,
+						{
+							requestId,
+							skipOrgLock: true,
+							verifiedRole: latestRole,
+							agentRunId: proposal.agentRunId,
+							auditDetailExtra,
+						},
+					);
+					committedTargetType = "transaction";
+					committedTargetId = committedTransaction.id;
+				} else if (proposal.kind === "USAGE_RECORD") {
+					const planId = readRequiredString(prepared.normalizedInput, "planId");
+					const usageDto = this.toCreateUsageDto(prepared.normalizedInput);
+					committedUsage = await this.usageService.createInTx(
+						tx,
+						actor,
+						planId,
+						usageDto,
+						{
+							requestId,
+							skipOrgLock: true,
+							verifiedRole: latestRole,
+							agentRunId: proposal.agentRunId,
+							auditDetailExtra,
+						},
+					);
+					committedTargetType = "usage_record";
+					committedTargetId = committedUsage.usage.id;
+				} else {
+					const correctionDto = this.toCorrectionRequestDto(
+						prepared.normalizedInput,
+					);
+					try {
+						committedCorrection = await this.correctionService.applyInTx(
+							tx,
+							actor,
+							correctionDto,
+							{
+								requestId,
+								skipOrgLock: true,
+								verifiedRole: latestRole,
+								agentRunId: proposal.agentRunId,
+								auditDetailExtra,
+							},
+						);
+					} catch (error) {
+						if (!isCorrectionTargetOrQuoteConflict(error)) {
+							throw error;
+						}
+						// D-S2-3：CORRECTION_TARGET_CHANGED / CORRECTION_QUOTE_CHANGED 统一落库 STALE 并在事务外抛 409 PROPOSAL_STALE
+						const refreshedPrepared = await this.buildProposalSnapshotInTx(
+							tx,
+							actor,
+							{
+								kind: "CORRECTION_APPLY",
+								inputPayload: effectiveRawInput,
+								defaultPrepPreference: preferences.prepPreference,
+							},
+						);
+						const freshDiff = computePreviewDiff(
+							oldSnapshot,
+							refreshedPrepared.previewSnapshot,
+						);
+						await tx.agentProposal.updateMany({
+							where: {
+								id: proposal.id,
+								...orgWhere(actor),
+								createdById: actor.userId,
+							},
+							data: {
+								status: "STALE",
+								inputPayload:
+									refreshedPrepared.normalizedInput as Prisma.InputJsonValue,
+								previewSnapshot:
+									refreshedPrepared.previewSnapshot as Prisma.InputJsonValue,
+								baseRevisions:
+									refreshedPrepared.baseRevisions as Prisma.InputJsonValue,
+								targetVersion: refreshedPrepared.targetVersion,
+							},
+						});
+						return {
+							outcome: "STALE",
+							staleReason: "TARGET_CHANGED",
+							message:
+								"账本在你预览后发生了更新，请对比最新试算并勾选确认后再记入账本",
+							diff: freshDiff,
+							refreshedPreview: refreshedPrepared.previewSnapshot,
+							baseRevisions: refreshedPrepared.baseRevisions,
+						};
+					}
+					committedTargetType = "correction";
+					committedTargetId = committedCorrection.correctionId;
 				}
 
 				await tx.agentProposal.updateMany({
@@ -917,7 +1213,7 @@ export class ProposalService {
 					data: {
 						status: "CONFIRMED",
 						confirmedById: actor.userId,
-						committedTargetType: "plan",
+						committedTargetType,
 						committedTargetId,
 						resolvedAt: now,
 						inputPayload:
@@ -925,6 +1221,7 @@ export class ProposalService {
 						previewSnapshot:
 							prepared.previewSnapshot as Prisma.InputJsonValue,
 						baseRevisions: prepared.baseRevisions as Prisma.InputJsonValue,
+						targetVersion: prepared.targetVersion,
 					},
 				});
 
@@ -942,7 +1239,7 @@ export class ProposalService {
 						proposalId: proposal.id,
 						agentRunId: proposal.agentRunId,
 						kind: proposal.kind,
-						committedTargetType: "plan",
+						committedTargetType,
 						committedTargetId,
 						userEdited,
 						fieldDiff,
@@ -967,6 +1264,9 @@ export class ProposalService {
 					proposal: toProposalViewDto(updated),
 					committedPlan,
 					committedPlanDetail,
+					committedTransaction,
+					committedUsage,
+					committedCorrection,
 					revisionRefreshed:
 						proposal.status === "PENDING" &&
 						revisionsChanged &&
@@ -1006,6 +1306,9 @@ export class ProposalService {
 					proposal: outcome.proposal,
 					committedPlan: outcome.committedPlan,
 					committedPlanDetail: outcome.committedPlanDetail,
+					committedTransaction: outcome.committedTransaction,
+					committedUsage: outcome.committedUsage,
+					committedCorrection: outcome.committedCorrection,
 					revisionRefreshed: outcome.revisionRefreshed,
 				};
 		}
@@ -1162,7 +1465,7 @@ export class ProposalService {
 		requestId: string | null = null,
 	): Promise<RecomputeProposalResultDto> {
 		const existing = await this.getById(actor, id);
-		if (!isProposalKind(existing.kind) || !isStage1ProposalKind(existing.kind)) {
+		if (!isProposalKind(existing.kind) || !isImplementedProposalKind(existing.kind)) {
 			throw new ProposalUnsupportedKindException(existing.kind);
 		}
 		const requiredPerm = requiredPermissionForKind(existing.kind);
@@ -1172,6 +1475,48 @@ export class ProposalService {
 		const ttlHours = env.AGENT_PROPOSAL_TTL_HOURS;
 		let deniedRole: OrganizationRole = actor.role;
 		let deniedPermission: Permission = requiredPerm;
+
+		// 若为依赖实时参考价的 TX_BUY（quoteAt !== null），在开启 Postgres 事务持锁前先获取真实最新牌价，
+		// 严禁伪造 quoteAt 或在事务持锁期间等外部网络 IO。
+		let refreshedQuote:
+			| {
+					exchangeRate: string;
+					principalAmount: string;
+					quantity: string;
+					quoteAt: Date;
+					quoteMeta: {
+						quoteSource: string;
+						quoteObservedAt: string;
+					};
+			  }
+			| null = null;
+		const isRecomputableStatus =
+			existing.status === "STALE" ||
+			existing.status === "EXPIRED" ||
+			existing.status === "LEGACY" ||
+			existing.status === "PENDING";
+		const canPrecheckRecompute =
+			can(actor.role, "agent.draft") &&
+			can(actor.role, requiredPerm) &&
+			isRecomputableStatus;
+		if (kind === "TX_BUY" && existing.quoteAt !== null && canPrecheckRecompute) {
+			const existingInput = asRecord(existing.inputPayload);
+			const currencyCode = readRequiredString(
+				existingInput,
+				"currencyCode",
+			).toUpperCase();
+			const existingQty = readRequiredString(existingInput, "quantity");
+			refreshedQuote = await this.resolveReferenceRateForTxBuy(
+				actor,
+				currencyCode,
+				existingQty,
+			);
+		} else if (kind === "CORRECTION_APPLY" && canPrecheckRecompute) {
+			await this.warmCorrectionQuoteOutsideTx(
+				actor,
+				asRecord(existing.inputPayload),
+			);
+		}
 
 		try {
 			return await this.prisma.$transaction(async (tx) => {
@@ -1218,10 +1563,27 @@ export class ProposalService {
 					);
 				}
 
+				const rawRecomputeInput = refreshedQuote
+					? {
+							...asRecord(proposal.inputPayload),
+							exchangeRate: refreshedQuote.exchangeRate,
+							principalAmount: refreshedQuote.principalAmount,
+							quantity: refreshedQuote.quantity,
+						}
+					: asRecord(proposal.inputPayload);
+				const nextQuoteAt = refreshedQuote
+					? refreshedQuote.quoteAt
+					: proposal.quoteAt;
+
 				const prepared = await this.buildProposalSnapshotInTx(tx, actor, {
 					kind,
-					inputPayload: asRecord(proposal.inputPayload),
+					inputPayload: rawRecomputeInput,
 					defaultPrepPreference: preferences.prepPreference,
+					quoteAt: nextQuoteAt,
+					existingSnapshot: {
+						...asRecord(proposal.previewSnapshot),
+						...(refreshedQuote ? refreshedQuote.quoteMeta : {}),
+					},
 				});
 
 				if (proposal.status === "STALE" || proposal.status === "PENDING") {
@@ -1240,7 +1602,8 @@ export class ProposalService {
 								prepared.previewSnapshot as Prisma.InputJsonValue,
 							baseRevisions:
 								prepared.baseRevisions as Prisma.InputJsonValue,
-							quoteAt: proposal.quoteAt ? now : null,
+							targetVersion: prepared.targetVersion,
+							quoteAt: nextQuoteAt,
 							expiresAt,
 							resolvedAt: null,
 						},
@@ -1298,7 +1661,8 @@ export class ProposalService {
 							prepared.previewSnapshot as Prisma.InputJsonValue,
 						baseRevisions:
 							prepared.baseRevisions as Prisma.InputJsonValue,
-						quoteAt: proposal.quoteAt ? now : null,
+						targetVersion: prepared.targetVersion,
+						quoteAt: nextQuoteAt,
 						expiresAt,
 					},
 				});
@@ -1390,12 +1754,12 @@ export class ProposalService {
 	}
 
 	private mergeEditableInput(
-		kind: Stage1ProposalKind,
+		kind: ImplementedProposalKind,
 		original: Record<string, unknown>,
 		patch: Record<string, unknown>,
 	): Record<string, unknown> {
+		const merged: Record<string, unknown> = { ...original };
 		if (kind === "PLAN_CREATE") {
-			const merged: Record<string, unknown> = { ...original };
 			const allowedKeys = new Set([
 				"name",
 				"targetCurrency",
@@ -1413,19 +1777,70 @@ export class ProposalService {
 			}
 			return merged;
 		}
-		const merged: Record<string, unknown> = { ...original };
-		const allowedKeys = new Set([
-			"newTargetAmount",
-			"newAllocAmount",
-			"pacePreference",
-			"prepLeadDays",
-			"startDate",
-			"confirmReopen",
-		]);
-		for (const [k, v] of Object.entries(patch)) {
-			if (allowedKeys.has(k) && v !== undefined) {
-				merged[k] = v;
+		if (kind === "PLAN_ADJUST") {
+			const allowedKeys = new Set([
+				"newTargetAmount",
+				"newAllocAmount",
+				"pacePreference",
+				"prepLeadDays",
+				"startDate",
+				"confirmReopen",
+			]);
+			for (const [k, v] of Object.entries(patch)) {
+				if (allowedKeys.has(k) && v !== undefined) {
+					merged[k] = v;
+				}
 			}
+			return merged;
+		}
+		if (kind === "TX_BUY") {
+			const allowedKeys = new Set([
+				"currencyCode",
+				"principalAmount",
+				"exchangeRate",
+				"quantity",
+				"feeAmount",
+				"transactedAt",
+				"planId",
+			]);
+			for (const [k, v] of Object.entries(patch)) {
+				if (allowedKeys.has(k) && v !== undefined) {
+					merged[k] = v;
+				}
+			}
+			return merged;
+		}
+		if (kind === "USAGE_RECORD") {
+			const allowedKeys = new Set(["amount", "usedAt", "remark"]);
+			for (const [k, v] of Object.entries(patch)) {
+				if (allowedKeys.has(k) && v !== undefined) {
+					merged[k] = v;
+				}
+			}
+			return merged;
+		}
+		// CORRECTION_APPLY：targetType 与 targetId 不可变，仅允许调整 reason 与 changes
+		if (patch.reason !== undefined) {
+			merged.reason = patch.reason;
+		}
+		if (patch.changes !== undefined) {
+			if (
+				!patch.changes ||
+				typeof patch.changes !== "object" ||
+				Array.isArray(patch.changes)
+			) {
+				throw new ProposalInvalidParamsException("changes 必须是对象");
+			}
+			const baseChanges = asRecord(original.changes);
+			const nextChanges: Record<string, unknown> = { ...baseChanges };
+			for (const [ck, cv] of Object.entries(
+				patch.changes as Record<string, unknown>,
+			)) {
+				if (cv !== undefined) {
+					nextChanges[ck] = cv;
+				}
+			}
+			merged.changes = nextChanges;
 		}
 		return merged;
 	}
@@ -1503,6 +1918,86 @@ export class ProposalService {
 		};
 	}
 
+	private normalizeTxBuyInput(raw: Record<string, unknown>): Record<string, unknown> {
+		const currencyCode = readRequiredString(raw, "currencyCode").toUpperCase();
+		const principalAmount = readRequiredString(raw, "principalAmount");
+		const exchangeRate = readRequiredString(raw, "exchangeRate");
+		const quantity = readRequiredString(raw, "quantity");
+		const transactedAt = normalizeDateIsoParam(
+			readRequiredString(raw, "transactedAt"),
+			"transactedAt",
+		);
+		let feeAmount: string | null = null;
+		if (raw.feeAmount !== undefined && raw.feeAmount !== null) {
+			feeAmount = readOptionalTrimmedString(raw, "feeAmount") ?? null;
+		}
+		const planId =
+			raw.planId === null
+				? null
+				: (readOptionalTrimmedString(raw, "planId") ?? null);
+		return {
+			currencyCode,
+			principalAmount,
+			exchangeRate,
+			quantity,
+			feeAmount,
+			transactedAt,
+			planId,
+		};
+	}
+
+	private normalizeUsageInput(raw: Record<string, unknown>): Record<string, unknown> {
+		const planId = readRequiredString(raw, "planId");
+		const amount = readRequiredString(raw, "amount");
+		const usedAt = normalizeDateIsoParam(
+			readRequiredString(raw, "usedAt"),
+			"usedAt",
+		);
+		const remark =
+			raw.remark === null
+				? null
+				: (readOptionalTrimmedString(raw, "remark") ?? null);
+		return {
+			planId,
+			amount,
+			usedAt,
+			remark,
+		};
+	}
+
+	private normalizeCorrectionInput(raw: Record<string, unknown>): {
+		targetType: CorrectionTargetTypeValue;
+		targetId: string;
+		reason: string;
+		changes: Record<string, unknown>;
+	} {
+		const targetTypeRaw = readRequiredString(raw, "targetType").toUpperCase();
+		if (
+			targetTypeRaw !== "TRANSACTION" &&
+			targetTypeRaw !== "USAGE" &&
+			targetTypeRaw !== "INITIAL_HOLDING"
+		) {
+			throw new ProposalInvalidParamsException(
+				`targetType 必须是 TRANSACTION / USAGE / INITIAL_HOLDING 之一，收到：${targetTypeRaw}`,
+			);
+		}
+		const targetId = readRequiredString(raw, "targetId");
+		const reason = readRequiredString(raw, "reason");
+		if (
+			!raw.changes ||
+			typeof raw.changes !== "object" ||
+			Array.isArray(raw.changes)
+		) {
+			throw new ProposalInvalidParamsException("changes 必须是对象");
+		}
+		return {
+			targetType: targetTypeRaw,
+			targetId,
+			reason,
+			changes: { ...(raw.changes as Record<string, unknown>) },
+		};
+	}
+
 	private toCreatePlanDto(
 		normalized: Record<string, unknown>,
 		agentRunId: string | null,
@@ -1553,24 +2048,176 @@ export class ProposalService {
 		};
 	}
 
+	private toCreateTransactionDto(
+		normalized: Record<string, unknown>,
+	): CreateTransactionDto {
+		return {
+			currencyCode: String(normalized.currencyCode),
+			principalAmount: String(normalized.principalAmount),
+			exchangeRate: String(normalized.exchangeRate),
+			quantity: String(normalized.quantity),
+			...(normalized.feeAmount !== undefined && normalized.feeAmount !== null
+				? { feeAmount: String(normalized.feeAmount) }
+				: {}),
+			transactedAt: String(normalized.transactedAt),
+			...(typeof normalized.planId === "string"
+				? { planId: normalized.planId }
+				: {}),
+		};
+	}
+
+	private toCreateUsageDto(
+		normalized: Record<string, unknown>,
+	): CreateUsageDto {
+		return {
+			amount: String(normalized.amount),
+			usedAt: String(normalized.usedAt),
+			...(typeof normalized.remark === "string"
+				? { remark: normalized.remark }
+				: {}),
+		};
+	}
+
+	private toCorrectionRequestDto(
+		normalized: Record<string, unknown>,
+	): CorrectionRequestDto {
+		return {
+			targetType: normalized.targetType as CorrectionTargetTypeValue,
+			targetId: String(normalized.targetId),
+			reason: String(normalized.reason),
+			changes: asRecord(normalized.changes),
+			...(typeof normalized.baseVersion === "number"
+				? { baseVersion: normalized.baseVersion }
+				: {}),
+			...(typeof normalized.baseUpdatedAt === "string"
+				? { baseUpdatedAt: normalized.baseUpdatedAt }
+				: {}),
+			...(typeof normalized.expectedUsageImpact === "string"
+				? { expectedUsageImpact: normalized.expectedUsageImpact }
+				: {}),
+			...(typeof normalized.previewQuoteKey === "string"
+				? { previewQuoteKey: normalized.previewQuoteKey }
+				: {}),
+		};
+	}
+
+	/**
+	 * 锁外/事务外预热初始持仓改币种的历史参考报价（W45 P1-1），避免持锁事务内触发 HTTP 回补或嵌套事务。
+	 */
+	private async warmCorrectionQuoteOutsideTx(
+		actor: ActorContext,
+		rawInput: Record<string, unknown>,
+	): Promise<void> {
+		if (rawInput.targetType !== "INITIAL_HOLDING") return;
+		const targetId =
+			typeof rawInput.targetId === "string" ? rawInput.targetId.trim() : "";
+		if (!targetId) return;
+		if (
+			!rawInput.changes ||
+			typeof rawInput.changes !== "object" ||
+			Array.isArray(rawInput.changes)
+		) {
+			return;
+		}
+		await this.correctionService.warmHoldingCurrencyQuoteIfNeeded(actor, {
+			targetType: "INITIAL_HOLDING",
+			targetId,
+			changes: rawInput.changes as Record<string, unknown>,
+		});
+	}
+
+	/**
+	 * 锁外/事务外校验并反查最新有效参考汇率（W45 P1-5 & P2-1）：
+	 * - 严格从 `rateItem.validUntil` 反推 `confirmedAt = validUntil - QUOTE_TTL_MS`，禁止用 `now` 兜底伪造新鲜度；
+	 * - 基于真实汇率联动计算三元组，保证落库前后满足 `assertSelfConsistent`。
+	 */
+	private async resolveReferenceRateForTxBuy(
+		actor: ActorContext,
+		currencyCode: string,
+		existingQty: string,
+	): Promise<{
+		exchangeRate: string;
+		principalAmount: string;
+		quantity: string;
+		quoteAt: Date;
+		quoteMeta: {
+			quoteSource: string;
+			quoteObservedAt: string;
+		};
+	}> {
+		const normalizedCurrency = currencyCode.trim().toUpperCase();
+		const preferences = await resolveOrganizationPreferences(
+			this.prisma,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次建账，请先前往 /onboarding 完成建账后再试算",
+			);
+		}
+		const latestResult = await this.rateService.getLatestForBooking(
+			preferences.baseCurrency,
+			[normalizedCurrency],
+		);
+		const rateItem =
+			"items" in latestResult ? latestResult.items?.[0] : latestResult;
+		if (!rateItem || !("rate" in rateItem)) {
+			throw new ProposalInvalidParamsException(
+				"当前无法获取最新参考汇率，请稍后重试或改用实际成交单据录入",
+			);
+		}
+		const validUntilMs = Date.parse(rateItem.validUntil);
+		const confirmedAtMs = validUntilMs - QUOTE_TTL_MS;
+		if (!Number.isFinite(validUntilMs) || confirmedAtMs <= 0) {
+			throw new ProposalInvalidParamsException(
+				"参考汇率确认时间无效，请稍后重试或改用实际成交单据录入",
+			);
+		}
+		const rawRateValue = rateItem.sellRate ?? rateItem.rate;
+		const newRate = roundRateTo8(rawRateValue);
+		const baseDp = getCurrency(preferences.baseCurrency)?.decimalPlaces ?? 2;
+		const quoteDp = getCurrency(normalizedCurrency)?.decimalPlaces ?? 2;
+		const recalcPrincipal = finalAmountOf(existingQty, newRate, baseDp);
+		const matchesQty = receivedAmountOf(recalcPrincipal, newRate, quoteDp).eq(
+			existingQty,
+		);
+		const matchesImplied = impliedRate(
+			recalcPrincipal,
+			existingQty,
+			quoteDp,
+		).eq(newRate);
+		const finalQty =
+			matchesQty || matchesImplied
+				? existingQty
+				: receivedAmountOf(recalcPrincipal, newRate, quoteDp).toFixed(quoteDp);
+		return {
+			exchangeRate: newRate.toFixed(8),
+			principalAmount: recalcPrincipal.toFixed(baseDp),
+			quantity: finalQty,
+			quoteAt: new Date(confirmedAtMs),
+			quoteMeta: {
+				quoteSource: rateItem.source,
+				quoteObservedAt: rateItem.observedAt,
+			},
+		};
+	}
+
 	private async buildProposalSnapshotInTx(
-		db: ProposalReadDb &
-			Pick<
-				Prisma.TransactionClient,
-				"account" | "planAllocation" | "organizationSettings" | "$queryRaw"
-			>,
+		db: ProposalSnapshotDb,
 		actor: ActorContext,
 		params: {
-			kind: Stage1ProposalKind;
+			kind: ImplementedProposalKind;
 			inputPayload: Record<string, unknown>;
 			defaultPrepPreference: string;
-			isTx?: boolean;
+			quoteAt?: Date | null;
+			existingSnapshot?: Record<string, unknown>;
 		},
 	): Promise<{
 		currencyCode: string;
 		normalizedInput: Record<string, unknown>;
 		previewSnapshot: Record<string, unknown>;
 		baseRevisions: Record<string, string>;
+		targetVersion: number | null;
 		reopenTriggered: boolean;
 	}> {
 		if (params.kind === "PLAN_CREATE") {
@@ -1612,87 +2259,218 @@ export class ProposalService {
 				normalizedInput,
 				previewSnapshot,
 				baseRevisions,
+				targetVersion: null,
 				reopenTriggered: false,
 			};
 		}
 
-		const normalizedAdjust = this.normalizeAdjustInput(params.inputPayload);
-		const planId = String(normalizedAdjust.planId);
-		const plan = await db.plan.findFirst({
-			where: { id: planId, ...orgWhere(actor) },
-			select: {
-				id: true,
-				name: true,
-				targetCurrency: true,
-				expectUseDate: true,
-				status: true,
-				updatedAt: true,
-			},
-		});
-		if (!plan) {
-			throw new PlanNotFoundException();
+		if (params.kind === "PLAN_ADJUST") {
+			const normalizedAdjust = this.normalizeAdjustInput(params.inputPayload);
+			const planId = String(normalizedAdjust.planId);
+			const plan = await db.plan.findFirst({
+				where: { id: planId, ...orgWhere(actor) },
+				select: {
+					id: true,
+					name: true,
+					targetCurrency: true,
+					expectUseDate: true,
+					status: true,
+					updatedAt: true,
+				},
+			});
+			if (!plan) {
+				throw new PlanNotFoundException();
+			}
+			const baseRevisions = await this.readLedgerRevisions(
+				db,
+				actor.organizationId,
+				[plan.targetCurrency],
+			);
+			const adjustDto: AdjustPreviewDto = {
+				...(normalizedAdjust.newTargetAmount !== undefined
+					? { newTargetAmount: String(normalizedAdjust.newTargetAmount) }
+					: {}),
+				...(normalizedAdjust.newAllocAmount !== undefined
+					? { newAllocAmount: String(normalizedAdjust.newAllocAmount) }
+					: {}),
+				...(normalizedAdjust.pacePreference !== undefined
+					? { pacePreference: String(normalizedAdjust.pacePreference) }
+					: {}),
+				...(normalizedAdjust.prepLeadDays !== undefined
+					? { prepLeadDays: Number(normalizedAdjust.prepLeadDays) }
+					: {}),
+				...(normalizedAdjust.startDate !== undefined
+					? {
+							startDate:
+								normalizedAdjust.startDate === null
+									? null
+									: String(normalizedAdjust.startDate),
+						}
+					: {}),
+			};
+			const adjustPreview: AdjustPreviewResultDto =
+				await this.planService.previewAdjust(actor, planId, adjustDto, db);
+
+			if (
+				adjustPreview.reopen &&
+				(normalizedAdjust.newAllocAmount !== undefined ||
+					normalizedAdjust.pacePreference !== undefined ||
+					normalizedAdjust.prepLeadDays !== undefined)
+			) {
+				throw new ProposalInvalidParamsException(
+					"已完成计划重新开启只调整目标金额，不能同时修改分配总额、节奏或准备缓冲",
+				);
+			}
+
+			// I-1：每次基于最新 plan 行构建快照时一律回填最新的 plan.updatedAt 乐观锁基准
+			const finalInput: Record<string, unknown> = {
+				...normalizedAdjust,
+				expectedUpdatedAt: plan.updatedAt.toISOString(),
+			};
+			const previewSnapshot: Record<string, unknown> = {
+				kind: "PLAN_ADJUST",
+				planId: plan.id,
+				planName: plan.name,
+				targetCurrency: plan.targetCurrency,
+				expectUseDate: plan.expectUseDate.toISOString(),
+				planStatus: plan.status,
+				adjustPreview,
+			};
+			return {
+				currencyCode: plan.targetCurrency,
+				normalizedInput: finalInput,
+				previewSnapshot,
+				baseRevisions,
+				targetVersion: null,
+				reopenTriggered: adjustPreview.reopen,
+			};
 		}
+
+		if (params.kind === "TX_BUY") {
+			const normalizedTx = this.normalizeTxBuyInput(params.inputPayload);
+			const currencyCode = String(normalizedTx.currencyCode);
+			const baseRevisions = await this.readLedgerRevisions(
+				db,
+				actor.organizationId,
+				[currencyCode],
+			);
+			const txPreview = await this.transactionService.preview(
+				actor,
+				this.toCreateTransactionDto(normalizedTx),
+				db,
+			);
+			const prevSnap = params.existingSnapshot ?? {};
+			const quoteSource =
+				typeof prevSnap.quoteSource === "string"
+					? prevSnap.quoteSource
+					: undefined;
+			const quoteObservedAt =
+				typeof prevSnap.quoteObservedAt === "string"
+					? prevSnap.quoteObservedAt
+					: undefined;
+			const previewSnapshot: Record<string, unknown> = {
+				kind: "TX_BUY",
+				...txPreview,
+				usedReferenceRate: Boolean(params.quoteAt),
+				...(quoteSource ? { quoteSource } : {}),
+				...(quoteObservedAt ? { quoteObservedAt } : {}),
+			};
+			return {
+				currencyCode,
+				normalizedInput: normalizedTx,
+				previewSnapshot,
+				baseRevisions,
+				targetVersion: null,
+				reopenTriggered: false,
+			};
+		}
+
+		if (params.kind === "USAGE_RECORD") {
+			const normalizedUsage = this.normalizeUsageInput(params.inputPayload);
+			const planId = String(normalizedUsage.planId);
+			const usagePreview = await this.usageService.preview(
+				actor,
+				planId,
+				this.toCreateUsageDto(normalizedUsage),
+				db,
+			);
+			const baseRevisions = await this.readLedgerRevisions(
+				db,
+				actor.organizationId,
+				[usagePreview.currencyCode],
+			);
+			const previewSnapshot: Record<string, unknown> = {
+				kind: "USAGE_RECORD",
+				...usagePreview,
+			};
+			return {
+				currencyCode: usagePreview.currencyCode,
+				normalizedInput: normalizedUsage,
+				previewSnapshot,
+				baseRevisions,
+				targetVersion: null,
+				reopenTriggered: false,
+			};
+		}
+
+		// CORRECTION_APPLY
+		const baseCorrection = this.normalizeCorrectionInput(params.inputPayload);
+		const inspected = await this.correctionService.inspectTargetInDb(
+			actor,
+			baseCorrection.targetType,
+			baseCorrection.targetId,
+			db,
+		);
+		const nextCurrency =
+			typeof baseCorrection.changes.currencyCode === "string"
+				? baseCorrection.changes.currencyCode.trim().toUpperCase()
+				: null;
+		const affectedCurrencies = nextCurrency
+			? [inspected.currencyCode, nextCurrency]
+			: [inspected.currencyCode];
 		const baseRevisions = await this.readLedgerRevisions(
 			db,
 			actor.organizationId,
-			[plan.targetCurrency],
+			affectedCurrencies,
 		);
-		const adjustDto: AdjustPreviewDto = {
-			...(normalizedAdjust.newTargetAmount !== undefined
-				? { newTargetAmount: String(normalizedAdjust.newTargetAmount) }
-				: {}),
-			...(normalizedAdjust.newAllocAmount !== undefined
-				? { newAllocAmount: String(normalizedAdjust.newAllocAmount) }
-				: {}),
-			...(normalizedAdjust.pacePreference !== undefined
-				? { pacePreference: String(normalizedAdjust.pacePreference) }
-				: {}),
-			...(normalizedAdjust.prepLeadDays !== undefined
-				? { prepLeadDays: Number(normalizedAdjust.prepLeadDays) }
-				: {}),
-			...(normalizedAdjust.startDate !== undefined
-				? {
-						startDate:
-							normalizedAdjust.startDate === null
-								? null
-								: String(normalizedAdjust.startDate),
-					}
-				: {}),
+		const reqDto: CorrectionRequestDto = {
+			targetType: baseCorrection.targetType,
+			targetId: baseCorrection.targetId,
+			reason: baseCorrection.reason,
+			changes: baseCorrection.changes,
+			...(baseCorrection.targetType === "INITIAL_HOLDING"
+				? { baseUpdatedAt: inspected.updatedAtIso }
+				: { baseVersion: inspected.version ?? 1 }),
 		};
-		const adjustPreview: AdjustPreviewResultDto =
-			await this.planService.previewAdjust(actor, planId, adjustDto, db);
-
-		if (
-			adjustPreview.reopen &&
-			(normalizedAdjust.newAllocAmount !== undefined ||
-				normalizedAdjust.pacePreference !== undefined ||
-				normalizedAdjust.prepLeadDays !== undefined)
-		) {
-			throw new ProposalInvalidParamsException(
-				"已完成计划重新开启只调整目标金额，不能同时修改分配总额、节奏或准备缓冲",
-			);
-		}
-
-		// I-1：每次基于最新 plan 行构建快照时一律回填最新的 plan.updatedAt 乐观锁基准
+		const correctionPreview = await this.correctionService.preview(
+			actor,
+			reqDto,
+			db,
+			{ backfill: false },
+		);
 		const finalInput: Record<string, unknown> = {
-			...normalizedAdjust,
-			expectedUpdatedAt: plan.updatedAt.toISOString(),
+			...baseCorrection,
+			...(baseCorrection.targetType === "INITIAL_HOLDING"
+				? { baseUpdatedAt: inspected.updatedAtIso }
+				: { baseVersion: inspected.version ?? 1 }),
+			...(correctionPreview.expectedUsageImpact
+				? { expectedUsageImpact: correctionPreview.expectedUsageImpact }
+				: {}),
+			...(correctionPreview.holdingQuote?.confirmationKey
+				? { previewQuoteKey: correctionPreview.holdingQuote.confirmationKey }
+				: {}),
 		};
 		const previewSnapshot: Record<string, unknown> = {
-			kind: "PLAN_ADJUST",
-			planId: plan.id,
-			planName: plan.name,
-			targetCurrency: plan.targetCurrency,
-			expectUseDate: plan.expectUseDate.toISOString(),
-			planStatus: plan.status,
-			adjustPreview,
+			kind: "CORRECTION_APPLY",
+			...correctionPreview,
 		};
 		return {
-			currencyCode: plan.targetCurrency,
+			currencyCode: inspected.currencyCode,
 			normalizedInput: finalInput,
 			previewSnapshot,
 			baseRevisions,
-			reopenTriggered: adjustPreview.reopen,
+			targetVersion: inspected.version,
+			reopenTriggered: false,
 		};
 	}
 
@@ -1700,16 +2478,20 @@ export class ProposalService {
 		tx: Prisma.TransactionClient,
 		actor: ActorContext,
 		params: {
-			kind: Stage1ProposalKind;
+			kind: ImplementedProposalKind;
 			originalInput: Record<string, unknown>;
 			effectiveInput: Record<string, unknown>;
 			defaultPrepPreference: string;
+			storedTargetVersion: number | null;
+			quoteAt: Date | null;
+			existingSnapshot: Record<string, unknown>;
 		},
 	): Promise<{
 		currencyCode: string;
 		normalizedInput: Record<string, unknown>;
 		previewSnapshot: Record<string, unknown>;
 		baseRevisions: Record<string, string>;
+		targetVersion: number | null;
 		targetUpdatedChanged: boolean;
 		reopenTriggered: boolean;
 	}> {
@@ -1727,33 +2509,154 @@ export class ProposalService {
 			return { ...built, targetUpdatedChanged: false };
 		}
 
-		const planId = readRequiredString(params.effectiveInput, "planId");
-		if (!(await lockOrgPlanAccount(tx, actor, planId))) {
-			throw new PlanNotFoundException();
-		}
-		const freshPlan = await tx.plan.findFirst({
-			where: { id: planId, ...orgWhere(actor) },
-			select: { updatedAt: true },
-		});
-		if (!freshPlan) {
-			throw new PlanNotFoundException();
-		}
-		const storedUpdatedAt = readOptionalTrimmedString(
-			params.originalInput,
-			"expectedUpdatedAt",
-		);
-		const currentUpdatedAtIso = freshPlan.updatedAt.toISOString();
-		const targetUpdatedChanged =
-			storedUpdatedAt !== undefined && storedUpdatedAt !== currentUpdatedAtIso;
+		if (params.kind === "PLAN_ADJUST") {
+			const planId = readRequiredString(params.effectiveInput, "planId");
+			if (!(await lockOrgPlanAccount(tx, actor, planId))) {
+				throw new PlanNotFoundException();
+			}
+			const freshPlan = await tx.plan.findFirst({
+				where: { id: planId, ...orgWhere(actor) },
+				select: { updatedAt: true },
+			});
+			if (!freshPlan) {
+				throw new PlanNotFoundException();
+			}
+			const storedUpdatedAt = readOptionalTrimmedString(
+				params.originalInput,
+				"expectedUpdatedAt",
+			);
+			const currentUpdatedAtIso = freshPlan.updatedAt.toISOString();
+			const targetUpdatedChanged =
+				storedUpdatedAt !== undefined && storedUpdatedAt !== currentUpdatedAtIso;
 
+			const built = await this.buildProposalSnapshotInTx(tx, actor, {
+				kind: "PLAN_ADJUST",
+				inputPayload: {
+					...params.effectiveInput,
+					expectedUpdatedAt: currentUpdatedAtIso,
+				},
+				defaultPrepPreference: params.defaultPrepPreference,
+			});
+			return { ...built, targetUpdatedChanged };
+		}
+
+		if (params.kind === "TX_BUY") {
+			const currencyCode = readRequiredString(
+				params.effectiveInput,
+				"currencyCode",
+			).toUpperCase();
+			await lockOrgLedgerAccounts(tx, actor.organizationId, [currencyCode]);
+			const built = await this.buildProposalSnapshotInTx(tx, actor, {
+				kind: "TX_BUY",
+				inputPayload: params.effectiveInput,
+				defaultPrepPreference: params.defaultPrepPreference,
+				quoteAt: params.quoteAt,
+				existingSnapshot: params.existingSnapshot,
+			});
+			return { ...built, targetUpdatedChanged: false };
+		}
+
+		if (params.kind === "USAGE_RECORD") {
+			const planId = readRequiredString(params.effectiveInput, "planId");
+			if (!(await lockOrgPlanAccount(tx, actor, planId))) {
+				throw new UsagePlanNotFoundException();
+			}
+			if (!(await lockOrgPlanRow(tx, actor, planId))) {
+				throw new UsagePlanNotFoundException();
+			}
+			const built = await this.buildProposalSnapshotInTx(tx, actor, {
+				kind: "USAGE_RECORD",
+				inputPayload: params.effectiveInput,
+				defaultPrepPreference: params.defaultPrepPreference,
+			});
+			return { ...built, targetUpdatedChanged: false };
+		}
+
+		// CORRECTION_APPLY：先探测币种 → 按排序币种锁组织账户 → 锁内重读版本/时间戳对比 → 重算预览
+		const parsed = this.normalizeCorrectionInput(params.effectiveInput);
+		const preInspected = await this.correctionService.inspectTargetInDb(
+			actor,
+			parsed.targetType,
+			parsed.targetId,
+			tx,
+		);
+		const nextCcy =
+			typeof parsed.changes.currencyCode === "string"
+				? parsed.changes.currencyCode.trim().toUpperCase()
+				: null;
+		const lockCurrencies = nextCcy
+			? [preInspected.currencyCode, nextCcy]
+			: [preInspected.currencyCode];
+		await lockOrgLedgerAccounts(tx, actor.organizationId, lockCurrencies);
+
+		const freshInspected = await this.correctionService.inspectTargetInDb(
+			actor,
+			parsed.targetType,
+			parsed.targetId,
+			tx,
+		);
 		const built = await this.buildProposalSnapshotInTx(tx, actor, {
-			kind: "PLAN_ADJUST",
-			inputPayload: {
-				...params.effectiveInput,
-				expectedUpdatedAt: currentUpdatedAtIso,
-			},
+			kind: "CORRECTION_APPLY",
+			inputPayload: params.effectiveInput,
 			defaultPrepPreference: params.defaultPrepPreference,
 		});
-		return { ...built, targetUpdatedChanged };
+
+		const storedVersion =
+			params.storedTargetVersion ??
+			normalizeOptionalInt(params.originalInput.baseVersion, "baseVersion") ??
+			null;
+		const storedUpdatedAt = readOptionalTrimmedString(
+			params.originalInput,
+			"baseUpdatedAt",
+		);
+		const versionChanged =
+			parsed.targetType !== "INITIAL_HOLDING" &&
+			storedVersion !== null &&
+			freshInspected.version !== storedVersion;
+		const updatedAtChanged =
+			parsed.targetType === "INITIAL_HOLDING" &&
+			storedUpdatedAt !== undefined &&
+			freshInspected.updatedAtIso !== storedUpdatedAt;
+		const storedUsageImpact = readOptionalTrimmedString(
+			params.originalInput,
+			"expectedUsageImpact",
+		);
+		const nextUsageImpact = readOptionalTrimmedString(
+			built.normalizedInput,
+			"expectedUsageImpact",
+		);
+		const userEditedCorrectionInputs =
+			readOptionalTrimmedString(params.originalInput, "reason") !==
+				parsed.reason ||
+			JSON.stringify(asRecord(params.originalInput.changes)) !==
+				JSON.stringify(parsed.changes);
+		const usageImpactChanged =
+			parsed.targetType === "USAGE" &&
+			!userEditedCorrectionInputs &&
+			storedUsageImpact !== undefined &&
+			nextUsageImpact !== undefined &&
+			storedUsageImpact !== nextUsageImpact;
+		const storedQuoteKey = readOptionalTrimmedString(
+			params.originalInput,
+			"previewQuoteKey",
+		);
+		const nextQuoteKey = readOptionalTrimmedString(
+			built.normalizedInput,
+			"previewQuoteKey",
+		);
+		const quoteKeyChanged =
+			parsed.targetType === "INITIAL_HOLDING" &&
+			storedQuoteKey !== undefined &&
+			nextQuoteKey !== undefined &&
+			storedQuoteKey !== nextQuoteKey;
+
+		return {
+			...built,
+			targetUpdatedChanged:
+				versionChanged ||
+				updatedAtChanged ||
+				usageImpactChanged ||
+				quoteKeyChanged,
+		};
 	}
 }

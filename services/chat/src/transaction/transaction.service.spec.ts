@@ -73,6 +73,7 @@ function createPrismaMock(overrides: {
 		findFirst: vi.fn().mockResolvedValue(overrides.linkedPlan ?? null),
 	};
 	const account = {
+		findFirst: vi.fn().mockResolvedValue(overrides.existingOrgAccount ?? null),
 		findUnique: vi.fn().mockResolvedValue(overrides.existingOrgAccount ?? null),
 		upsert: vi.fn().mockResolvedValue({ id: "acc-org" }),
 	};
@@ -289,5 +290,90 @@ describe("TransactionService（W23 单元测试）", () => {
 		);
 		expect(rolledBack).toBe(true);
 		expect(audit.recordStandalone).not.toHaveBeenCalled();
+	});
+
+	it("preview 只读试算零副作用：正确区分 feeAmount=null 与 \"0\"，并校验关联计划", async () => {
+		const prisma = createPrismaMock({
+			existingOrgAccount: { id: "acc-org", balance: new Prisma.Decimal("250") },
+			linkedPlan: {
+				id: "plan-usd",
+				organizationId: "org-1",
+				targetCurrency: "USD",
+				name: "美元计划",
+			},
+		});
+		const audit = createAuditMock();
+		const service = new TransactionService(
+			prisma as unknown as PrismaService,
+			audit,
+		);
+
+		const unknownFeePreview = await service.preview(FINANCE_ACTOR, {
+			currencyCode: "USD",
+			principalAmount: "720.00",
+			exchangeRate: "7.20000000",
+			quantity: "100.00",
+			transactedAt: T_YESTERDAY,
+			planId: "plan-usd",
+		});
+		expect(unknownFeePreview.feeAmount).toBeNull();
+		expect(unknownFeePreview.totalCost).toBeNull();
+		expect(unknownFeePreview.feeKnown).toBe(false);
+		expect(unknownFeePreview.balanceBefore).toBe("250.0000");
+		expect(unknownFeePreview.balanceAfter).toBe("350.0000");
+		expect(unknownFeePreview.unitCost).toBe("7.2000000000");
+		expect(unknownFeePreview.planName).toBe("美元计划");
+		expect(prisma.$transaction).not.toHaveBeenCalled();
+		expect(prisma.transaction.create).not.toHaveBeenCalled();
+		expect(prisma.account.upsert).not.toHaveBeenCalled();
+		expect(audit.recordInTx).not.toHaveBeenCalled();
+
+		const zeroFeePreview = await service.preview(FINANCE_ACTOR, {
+			currencyCode: "USD",
+			principalAmount: "720.00",
+			exchangeRate: "7.20000000",
+			quantity: "100.00",
+			feeAmount: "0",
+			transactedAt: T_YESTERDAY,
+		});
+		expect(zeroFeePreview.feeAmount).toBe("0.0000");
+		expect(zeroFeePreview.totalCost).toBe("720.0000");
+		expect(zeroFeePreview.feeKnown).toBe(true);
+	});
+
+	it("createInTx 支持 skipOrgLock + verifiedRole 复验并透传 agentRunId 与 auditDetailExtra", async () => {
+		const prisma = createPrismaMock({
+			existingOrgAccount: { id: "acc-org", balance: new Prisma.Decimal("0") },
+		});
+		const audit = createAuditMock();
+		const service = new TransactionService(
+			prisma as unknown as PrismaService,
+			audit,
+		);
+
+		await service.createInTx(
+			prisma as unknown as Prisma.TransactionClient,
+			FINANCE_ACTOR,
+			VALID_DTO,
+			{
+				skipOrgLock: true,
+				verifiedRole: "ADMIN",
+				agentRunId: "run_tx_1",
+				auditDetailExtra: { proposalId: "prop-tx-1", userEdited: true },
+			},
+		);
+
+		// 跳过重锁时不再调用 lockOrganizationForActor 的 membership.findUnique
+		expect(prisma.membership.findUnique).not.toHaveBeenCalled();
+		expect(audit.recordInTx).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({
+				agentRunId: "run_tx_1",
+				detail: expect.objectContaining({
+					proposalId: "prop-tx-1",
+					userEdited: true,
+				}),
+			}),
+		);
 	});
 });

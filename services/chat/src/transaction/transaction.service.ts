@@ -6,7 +6,7 @@ import {
 	Logger,
 } from "@nestjs/common";
 import { getCurrency } from "@fxplanner-new/money";
-import type { Transaction as TransactionModel } from "@prisma/client";
+import { Prisma, type Transaction as TransactionModel } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import {
 	lockOrgLedgerAccounts,
@@ -34,7 +34,11 @@ import {
 	assertUnitCostInRange,
 	buildPurchaseLot,
 } from "../account/account-calculator";
-import type { CreateTransactionDto, TransactionDto } from "./dto/transaction.dto";
+import type {
+	CreateTransactionDto,
+	TransactionDto,
+	TransactionPreviewDto,
+} from "./dto/transaction.dto";
 import {
 	assertQuantityPrecision,
 	assertRateDecimalPlaces,
@@ -84,6 +88,20 @@ export class TransactionNotFoundException extends HttpException {
 	}
 }
 
+export interface TransactionWriteTxOptions {
+	requestId?: string | null;
+	skipOrgLock?: boolean;
+	verifiedRole?: OrganizationRole;
+	agentRunId?: string | null;
+	auditDetailExtra?: Record<string, unknown>;
+	onDeniedRole?: (role: OrganizationRole) => void;
+}
+
+export type TransactionPreviewDb = Pick<
+	Prisma.TransactionClient,
+	"account" | "plan" | "organizationSettings"
+>;
+
 @Injectable()
 export class TransactionService {
 	private readonly logger = new Logger(TransactionService.name);
@@ -94,137 +112,232 @@ export class TransactionService {
 	) {}
 
 	/**
+	 * 只读试算买入影响（Stage 2 W45）：零副作用校验三值自洽、日期范围、关联计划与单位成本容量，
+	 * 返回记入前后余额与批次单位成本，供 ProposalService 与试算预览共用。
+	 */
+	async preview(
+		actor: ReadScope,
+		dto: CreateTransactionDto,
+		db: TransactionPreviewDb = this.prisma,
+	): Promise<TransactionPreviewDto> {
+		const params = this.parseParams(dto);
+		assertUnitCostInRange(params.principalAmount, params.feeAmount, params.quantity);
+
+		const preferences = await resolveOrganizationPreferences(
+			db,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再试算交易",
+			);
+		}
+		assertTransactedAtInRange(
+			params.transactedAt,
+			new Date(),
+			preferences.ledgerStartedAt,
+		);
+
+		let planName: string | null = null;
+		if (dto.planId) {
+			const plan = await db.plan.findFirst({
+				where: { id: dto.planId, ...orgWhere(actor) },
+				select: {
+					id: true,
+					organizationId: true,
+					targetCurrency: true,
+					name: true,
+				},
+			});
+			if (!plan) {
+				throw new PlanNotFoundException();
+			}
+			assertParentChildSameOrg(plan.organizationId, actor.organizationId);
+			if (plan.targetCurrency !== params.currencyCode) {
+				throw new PlanCurrencyMismatchException();
+			}
+			planName = plan.name;
+		}
+
+		const account = await db.account.findFirst({
+			where: {
+				organizationId: actor.organizationId,
+				currencyCode: params.currencyCode,
+			},
+			select: { balance: true },
+		});
+		const balanceBefore = account?.balance ?? new Prisma.Decimal(0);
+		const balanceAfter = balanceBefore.add(params.quantity);
+		const totalCostDecimal = params.principalAmount.add(params.feeAmount ?? 0);
+		const unitCost = totalCostDecimal.div(params.quantity);
+
+		return {
+			currencyCode: params.currencyCode,
+			baseCurrency: preferences.baseCurrency,
+			quantity: params.quantity.toFixed(4),
+			principalAmount: params.principalAmount.toFixed(4),
+			feeAmount: params.feeAmount === null ? null : params.feeAmount.toFixed(4),
+			totalCost: params.feeAmount === null ? null : totalCostDecimal.toFixed(4),
+			feeKnown: params.feeAmount !== null,
+			exchangeRate: params.exchangeRate.toFixed(8),
+			unitCost: unitCost.toFixed(10),
+			planId: dto.planId ?? null,
+			planName,
+			transactedAt: params.transactedAt.toISOString(),
+			balanceBefore: balanceBefore.toFixed(4),
+			balanceAfter: balanceAfter.toFixed(4),
+		};
+	}
+
+	/**
 	 * 创建买入记录（POST /api/transactions，方案 §5.1 / ToB R1 W23）：
 	 * 参数解析与自洽校验（事务外，失败不进事务）→ unitCost 容量预校验（事务外，§3.4）→
-	 * 交互式事务——
-	 * ① lockOrganizationForActor 重读最新角色并复验 transaction.create（锁等降权 → 403 + DENIED 审计）
-	 * ② resolveOrganizationPreferences 解析组织建账态（409）与记账起点
-	 * ③ lockOrgLedgerAccounts 锁定组织账本账户（组织维度，无用户维度 legacy 锁）
-	 * ④ planId 非空时按 orgWhere(actor) 校验计划归属（404）/同组织一致/币种一致（400）
-	 * ⑤ 经 upsertOrgAccount 收口组织账户行并累加余额
-	 * ⑥ 插入 Transaction（organizationId + createdById）与 CostLot（带 organizationId）
-	 * ⑦ 同事务写入 transaction.create 审计日志（审计失败整单回滚）。
+	 * 交互式事务委托 createInTx 执行并写审计。
 	 */
 	async create(
 		actor: ActorContext,
 		dto: CreateTransactionDto,
 		requestId: string | null = null,
 	): Promise<TransactionDto> {
-		const params = this.parseParams(dto);
-
-		// unitCost 容量预校验（§3.4）：Decimal(20,10) 整数位仅 10 位，合法录入域可达 unitCost=1e11，
-		// 溢出时 Prisma 抛 P2000 变 500——必须在进入事务前拦截（400 INVALID_TRANSACTION_PARAMS）
-		assertUnitCostInRange(params.principalAmount, params.feeAmount, params.quantity);
-
 		let deniedRole: OrganizationRole = actor.role;
 		try {
-			return await this.prisma.$transaction(async (tx) => {
-				const latestRole = await lockOrganizationForActor(tx, actor);
-				if (!can(latestRole, "transaction.create")) {
-					deniedRole = latestRole;
-					throw new PermissionDeniedException();
-				}
-
-				const preferences = await resolveOrganizationPreferences(
-					tx,
-					actor.organizationId,
-				);
-				if (!preferences) {
-					throw new OnboardingNotCompletedException(
-						"尚未完成首次设置，请先前往 /onboarding 完成建账后再录入交易",
-					);
-				}
-				assertTransactedAtInRange(
-					params.transactedAt,
-					new Date(),
-					preferences.ledgerStartedAt,
-				);
-
-				await lockOrgLedgerAccounts(
-					tx,
-					actor.organizationId,
-					[params.currencyCode],
-				);
-
-				// 关联计划校验：裸外键（无 Prisma relation），按 orgWhere(actor) 校验归属与币种
-				let planName: string | null = null;
-				if (dto.planId) {
-					const plan = await tx.plan.findFirst({
-						where: { id: dto.planId, ...orgWhere(actor) },
-						select: {
-							id: true,
-							organizationId: true,
-							targetCurrency: true,
-							name: true,
-						},
-					});
-					if (!plan) {
-						throw new PlanNotFoundException();
-					}
-					assertParentChildSameOrg(plan.organizationId, actor.organizationId);
-					if (plan.targetCurrency !== params.currencyCode) {
-						throw new PlanCurrencyMismatchException();
-					}
-					planName = plan.name;
-				}
-
-				// 账户建户与余额累加（组织内同币种恒有且仅有一行账户；新币种由操作者建户）
-				await upsertOrgAccount({
-					tx,
-					organizationId: actor.organizationId,
-					currencyCode: params.currencyCode,
-					actorUserId: actor.userId,
-					computeBalance: ({ existingBalance }) =>
-						existingBalance.add(params.quantity),
-				});
-
-				// 落交易记录：提交的汇率一律视为实际成交数据（doc 14）
-				const transaction = await tx.transaction.create({
-					data: {
-						organizationId: actor.organizationId,
-						createdById: actor.userId,
-						currencyCode: params.currencyCode,
-						quantity: params.quantity,
-						principalAmount: params.principalAmount,
-						feeAmount: params.feeAmount,
-						exchangeRate: params.exchangeRate,
-						rateSource: "MANUAL",
-						rateObservedAt: params.transactedAt,
-						planId: dto.planId ?? null,
-						transactedAt: params.transactedAt,
+			return await this.prisma.$transaction((tx) =>
+				this.createInTx(tx, actor, dto, {
+					requestId,
+					onDeniedRole: (role) => {
+						deniedRole = role;
 					},
-				});
-
-				// 补写成本批次（§3.4）：与存量回填共用 buildPurchaseLot（含 organizationId 与容量预校验），
-				// remainingQty=quantity（新批次未消耗）；任一后续失败随事务整体回滚
-				await tx.costLot.create({ data: buildPurchaseLot(transaction) });
-
-				await this.auditService.recordInTx(tx, {
-					organizationId: actor.organizationId,
-					actorUserId: actor.userId,
-					actorType: "USER",
-					action: "transaction.create",
-					targetType: "transaction",
-					targetId: transaction.id,
-					result: "SUCCESS",
-					requestId: requestId ?? null,
-					detail: {
-						currencyCode: transaction.currencyCode,
-						quantity: transaction.quantity.toFixed(4),
-						principalAmount: transaction.principalAmount.toFixed(4),
-						feeKnown: transaction.feeAmount !== null,
-						planId: transaction.planId,
-					},
-				});
-
-				return this.toTransactionDto(transaction, planName);
-			});
+				}),
+			);
 		} catch (error) {
 			if (error instanceof PermissionDeniedException) {
 				await this.recordDeniedAudit(actor, deniedRole, requestId);
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * 事务内创建买入记录（供 create 与 ProposalService.confirm 单事务原子调用）：
+	 * 当 options.skipOrgLock=true 时须传入锁内已重读的 verifiedRole。
+	 */
+	async createInTx(
+		tx: Prisma.TransactionClient,
+		actor: ActorContext,
+		dto: CreateTransactionDto,
+		options: TransactionWriteTxOptions = {},
+	): Promise<TransactionDto> {
+		const requestId = options.requestId ?? null;
+		const params = this.parseParams(dto);
+
+		// unitCost 容量预校验（§3.4）：Decimal(20,10) 整数位仅 10 位，合法录入域可达 unitCost=1e11，
+		// 溢出时 Prisma 抛 P2000 变 500——必须在进入事务前拦截（400 INVALID_TRANSACTION_PARAMS）
+		assertUnitCostInRange(params.principalAmount, params.feeAmount, params.quantity);
+
+		const latestRole =
+			options.skipOrgLock && options.verifiedRole
+				? options.verifiedRole
+				: await lockOrganizationForActor(tx, actor);
+		if (!can(latestRole, "transaction.create")) {
+			options.onDeniedRole?.(latestRole);
+			throw new PermissionDeniedException();
+		}
+
+		const preferences = await resolveOrganizationPreferences(
+			tx,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再录入交易",
+			);
+		}
+		assertTransactedAtInRange(
+			params.transactedAt,
+			new Date(),
+			preferences.ledgerStartedAt,
+		);
+
+		await lockOrgLedgerAccounts(
+			tx,
+			actor.organizationId,
+			[params.currencyCode],
+		);
+
+		// 关联计划校验：裸外键（无 Prisma relation），按 orgWhere(actor) 校验归属与币种
+		let planName: string | null = null;
+		if (dto.planId) {
+			const plan = await tx.plan.findFirst({
+				where: { id: dto.planId, ...orgWhere(actor) },
+				select: {
+					id: true,
+					organizationId: true,
+					targetCurrency: true,
+					name: true,
+				},
+			});
+			if (!plan) {
+				throw new PlanNotFoundException();
+			}
+			assertParentChildSameOrg(plan.organizationId, actor.organizationId);
+			if (plan.targetCurrency !== params.currencyCode) {
+				throw new PlanCurrencyMismatchException();
+			}
+			planName = plan.name;
+		}
+
+		// 账户建户与余额累加（组织内同币种恒有且仅有一行账户；新币种由操作者建户）
+		await upsertOrgAccount({
+			tx,
+			organizationId: actor.organizationId,
+			currencyCode: params.currencyCode,
+			actorUserId: actor.userId,
+			computeBalance: ({ existingBalance }) =>
+				existingBalance.add(params.quantity),
+		});
+
+		// 落交易记录：提交的汇率一律视为实际成交数据（doc 14）
+		const transaction = await tx.transaction.create({
+			data: {
+				organizationId: actor.organizationId,
+				createdById: actor.userId,
+				currencyCode: params.currencyCode,
+				quantity: params.quantity,
+				principalAmount: params.principalAmount,
+				feeAmount: params.feeAmount,
+				exchangeRate: params.exchangeRate,
+				rateSource: "MANUAL",
+				rateObservedAt: params.transactedAt,
+				planId: dto.planId ?? null,
+				transactedAt: params.transactedAt,
+			},
+		});
+
+		// 补写成本批次（§3.4）：与存量回填共用 buildPurchaseLot（含 organizationId 与容量预校验），
+		// remainingQty=quantity（新批次未消耗）；任一后续失败随事务整体回滚
+		await tx.costLot.create({ data: buildPurchaseLot(transaction) });
+
+		await this.auditService.recordInTx(tx, {
+			organizationId: actor.organizationId,
+			actorUserId: actor.userId,
+			actorType: "USER",
+			action: "transaction.create",
+			targetType: "transaction",
+			targetId: transaction.id,
+			result: "SUCCESS",
+			requestId,
+			agentRunId: options.agentRunId ?? null,
+			detail: {
+				currencyCode: transaction.currencyCode,
+				quantity: transaction.quantity.toFixed(4),
+				principalAmount: transaction.principalAmount.toFixed(4),
+				feeKnown: transaction.feeAmount !== null,
+				planId: transaction.planId,
+				...(options.auditDetailExtra ?? {}),
+			},
+		});
+
+		return this.toTransactionDto(transaction, planName);
 	}
 
 	/**

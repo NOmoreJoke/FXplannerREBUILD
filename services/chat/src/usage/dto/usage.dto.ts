@@ -217,3 +217,85 @@ export class UsageErrorDto {
 	})
 	message!: string;
 }
+
+/** 资金使用试算中的单条 FIFO 批次扣减明细（Stage 2 W45） */
+export class UsagePreviewLotSliceDto {
+	@ApiProperty({ description: "成本批次 ID", type: String })
+	lotId!: string;
+
+	@ApiProperty({
+		description: "批次来源类型",
+		enum: ["INITIAL", "PURCHASE"],
+		type: String,
+	})
+	sourceType!: string;
+
+	@ApiProperty({ description: "来源记录 ID", type: String })
+	sourceId!: string;
+
+	@ApiProperty({ description: "批次取得时间（ISO 8601）", type: String })
+	acquiredAt!: string;
+
+	@ApiProperty({ description: "批次单位成本（10 位）", type: String })
+	unitCost!: string;
+
+	@ApiProperty({ description: "扣减前批次剩余数量（4 位）", type: String })
+	remainingBefore!: string;
+
+	@ApiProperty({ description: "本次拟使用数量（4 位）", type: String })
+	quantity!: string;
+
+	@ApiProperty({ description: "扣减后批次剩余数量（4 位）", type: String })
+	remainingAfter!: string;
+
+	@ApiProperty({ description: "本批拟分摊成本（4 位）", type: String })
+	cost!: string;
+
+	@ApiProperty({ description: "该批次买入时手续费是否未知（未知时成本为最低估计）", type: Boolean })
+	feeUnknown!: boolean;
+}
+
+/** 资金使用只读试算结果（Stage 2 W45：ProposalService 与前端预览共用） */
+export class UsagePreviewDto {
+	@ApiProperty({ description: "计划 ID", type: String })
+	planId!: string;
+
+	@ApiProperty({ description: "计划名称（可空）", type: String, nullable: true })
+	planName!: string | null;
+
+	@ApiProperty({ description: "币种（ISO 4217）", type: String })
+	currencyCode!: string;
+
+	@ApiProperty({ description: "当前组织本位币", type: String })
+	baseCurrency!: string;
+
+	@ApiProperty({ description: "本次使用外币金额（4 位）", type: String })
+	amount!: string;
+
+	@ApiProperty({ description: "使用日期（ISO 8601 UTC）", type: String })
+	usedAt!: string;
+
+	@ApiProperty({ description: "备注（可空）", type: String, nullable: true })
+	remark!: string | null;
+
+	@ApiProperty({ description: "FIFO 拟分摊合计成本（本位币，4 位）", type: String })
+	totalCost!: string;
+
+	@ApiProperty({ description: "是否命中手续费未知批次（为 true 时应提示最低估计）", type: Boolean })
+	hasUnknownFee!: boolean;
+
+	@ApiProperty({ description: "FIFO 逐批扣减明细", type: [UsagePreviewLotSliceDto] })
+	slices!: UsagePreviewLotSliceDto[];
+
+	@ApiProperty({ description: "记入前组织账户余额（4 位）", type: String })
+	accountBalanceBefore!: string;
+
+	@ApiProperty({ description: "记入后组织账户余额（4 位）", type: String })
+	accountBalanceAfter!: string;
+
+	@ApiProperty({ description: "记入前计划资金面快照", type: PlanFundSummaryDto })
+	planBefore!: PlanFundSummaryDto;
+
+	@ApiProperty({ description: "记入后计划资金面快照", type: PlanFundSummaryDto })
+	planAfter!: PlanFundSummaryDto;
+}

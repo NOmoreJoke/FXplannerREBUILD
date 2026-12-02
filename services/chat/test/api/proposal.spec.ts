@@ -3,8 +3,13 @@ import type { INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ActorContext } from "../../src/authorization/authorization.types";
+import {
+	CorrectionService,
+	CorrectionTargetChangedException,
+} from "../../src/correction/correction.service";
 import { ProposalService } from "../../src/proposal/proposal.service";
 import { PrismaService } from "../../src/prisma/prisma.service";
+import { RateService } from "../../src/rate/rate.service";
 import {
 	cleanupOrgLedgers,
 	createOrgLedger,
@@ -1116,5 +1121,751 @@ describe("ProposalModule API (/api/organizations/current/proposals)", () => {
 			.set(orgHeaders(ledgerA.owner, ledgerA.orgId))
 			.expect(409);
 		expect(expRecompLimit.body.code).toBe("PROPOSAL_ACTIVE_LIMIT_EXCEEDED");
+	});
+});
+
+describe("Stage 2 W45：TX_BUY / USAGE_RECORD / CORRECTION_APPLY 提案全生命周期", () => {
+	let ctx: TestContext;
+	let app: INestApplication;
+	let prisma: PrismaService;
+	let proposalService: ProposalService;
+	let correctionService: CorrectionService;
+	let rateService: RateService;
+
+	const trackedLedgers: OrgLedger[] = [];
+	let ledgerS2: OrgLedger;
+	let ledgerOther: OrgLedger;
+	let operatorMember: TestUser;
+	let viewerMember: TestUser;
+	let ownerActor: ActorContext;
+
+	const T_YESTERDAY = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+	beforeAll(async () => {
+		ctx = await createTestApp();
+		app = ctx.app;
+		prisma = ctx.prisma;
+		proposalService = app.get(ProposalService);
+		correctionService = app.get(CorrectionService);
+		rateService = app.get(RateService);
+
+		ledgerS2 = await createOrgLedger(app, prisma, "proposal-s2", [
+			"OPERATOR",
+			"VIEWER",
+		]);
+		trackedLedgers.push(ledgerS2);
+		operatorMember = ledgerS2.members[0]!;
+		viewerMember = ledgerS2.members[1]!;
+
+		ledgerOther = await createOrgLedger(app, prisma, "proposal-s2-other", []);
+		trackedLedgers.push(ledgerOther);
+
+		const m = await prisma.membership.findUniqueOrThrow({
+			where: {
+				organizationId_userId: {
+					organizationId: ledgerS2.orgId,
+					userId: ledgerS2.owner.userId,
+				},
+			},
+		});
+		ownerActor = {
+			userId: ledgerS2.owner.userId,
+			organizationId: ledgerS2.orgId,
+			membershipId: m.id,
+			role: "OWNER",
+		};
+	});
+
+	afterAll(async () => {
+		await cleanupOrgLedgers(prisma, ...trackedLedgers);
+		await closeTestApps(app);
+	});
+
+	it("TX_BUY：粘贴水单微调入账 + 参考价 5 分钟过期拦截 + recompute 真实刷价 + RBAC/跨组织隔离", async () => {
+		const agentRunId = `run_${randomUUID().slice(0, 12)}`;
+		// 1. 粘贴水单（quoteAt = null）：微调后确认入账
+		const txBuyProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "TX_BUY",
+			agentRunId,
+			inputPayload: {
+				currencyCode: "USD",
+				principalAmount: "710.00",
+				exchangeRate: "7.10000000",
+				quantity: "100.00",
+				transactedAt: T_YESTERDAY,
+			},
+		});
+		expect(txBuyProp.status).toBe("PENDING");
+		expect(txBuyProp.previewSnapshot.usedReferenceRate).toBe(false);
+		expect(txBuyProp.previewSnapshot.feeKnown).toBe(false);
+
+		// OPERATOR 无法起草 TX_BUY / USAGE_RECORD / CORRECTION_APPLY；
+		// 若成员先在 FINANCE 角色起草后被降权为 OPERATOR，其本人调 /preview、/confirm、/recompute 均被 403 拦截
+		const operatorMembership = await prisma.membership.findUniqueOrThrow({
+			where: {
+				organizationId_userId: {
+					organizationId: ledgerS2.orgId,
+					userId: operatorMember.userId,
+				},
+			},
+		});
+		const opActor: ActorContext = {
+			userId: operatorMember.userId,
+			organizationId: ledgerS2.orgId,
+			membershipId: operatorMembership.id,
+			role: "OPERATOR",
+		};
+		for (const forbiddenKind of ["TX_BUY", "USAGE_RECORD", "CORRECTION_APPLY"] as const) {
+			await expect(
+				proposalService.createPendingFromAgent(opActor, {
+					kind: forbiddenKind,
+					inputPayload: { currencyCode: "USD" },
+				}),
+			).rejects.toMatchObject({ status: 403 });
+		}
+
+		await prisma.membership.update({
+			where: { id: operatorMembership.id },
+			data: { role: "FINANCE" },
+		});
+		const finProp = await proposalService.createPendingFromAgent(
+			{ ...opActor, role: "FINANCE" },
+			{
+				kind: "TX_BUY",
+				inputPayload: {
+					currencyCode: "USD",
+					principalAmount: "710.00",
+					exchangeRate: "7.10000000",
+					quantity: "100.00",
+					transactedAt: T_YESTERDAY,
+				},
+			},
+		);
+		await prisma.membership.update({
+			where: { id: operatorMembership.id },
+			data: { role: "OPERATOR" },
+		});
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${finProp.id}/preview`)
+			.set(orgHeaders(operatorMember, ledgerS2.orgId))
+			.send({ inputPayload: { feeAmount: "10.00" } })
+			.expect(403);
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${finProp.id}/confirm`)
+			.set(orgHeaders(operatorMember, ledgerS2.orgId))
+			.send({})
+			.expect(403);
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${finProp.id}/recompute`)
+			.set(orgHeaders(operatorMember, ledgerS2.orgId))
+			.expect(403);
+		// VIEWER 无法调写入端点
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${txBuyProp.id}/dismiss`)
+			.set(orgHeaders(viewerMember, ledgerS2.orgId))
+			.expect(403);
+		// 跨组织 404 隔离
+		await request(app.getHttpServer())
+			.get(`/api/organizations/current/proposals/${txBuyProp.id}`)
+			.set(orgHeaders(ledgerOther.owner, ledgerOther.orgId))
+			.expect(404);
+
+		// 微调补录手续费 15.00
+		const previewRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${txBuyProp.id}/preview`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ inputPayload: { feeAmount: "15.00" } })
+			.expect(200);
+		expect(previewRes.body.data.previewSnapshot.feeKnown).toBe(true);
+		expect(previewRes.body.data.previewSnapshot.totalCost).toBe("725.0000");
+
+		const confirmRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${txBuyProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ inputPayload: { feeAmount: "15.00" } })
+			.expect(200);
+		expect(confirmRes.body.data.proposal.status).toBe("CONFIRMED");
+		expect(confirmRes.body.data.proposal.committedTargetType).toBe("transaction");
+		expect(confirmRes.body.data.committedTransaction.totalCost).toBe("725.0000");
+
+		const audits = await prisma.auditLog.findMany({
+			where: { organizationId: ledgerS2.orgId, agentRunId, result: "SUCCESS" },
+			orderBy: { action: "asc" },
+		});
+		expect(audits.map((a) => a.action)).toEqual([
+			"proposal.confirm",
+			"transaction.create",
+		]);
+
+		// 2. 带实时参考价（quoteAt != null）：服务端强制校验并覆盖调用方汇率，超 5 分钟过期阻断，recompute 调 RateService 诚实刷价
+		const sixMinAgo = new Date(Date.now() - 6 * 60 * 1000);
+		const initialConfirmedAt = new Date(Date.now() - 20 * 1000);
+		const createSpy = vi
+			.spyOn(rateService, "getLatestForBooking")
+			.mockResolvedValueOnce({
+				base: "CNY",
+				target: "USD",
+				rate: "7.08000000",
+				sellRate: "7.10000000",
+				source: "abc",
+				observedAt: initialConfirmedAt.toISOString(),
+				validUntil: new Date(
+					initialConfirmedAt.getTime() + 5 * 60 * 1000,
+				).toISOString(),
+				fresh: true,
+			});
+		let freshProp: Awaited<
+			ReturnType<typeof proposalService.createPendingFromAgent>
+		>;
+		try {
+			freshProp = await proposalService.createPendingFromAgent(ownerActor, {
+				kind: "TX_BUY",
+				inputPayload: {
+					currencyCode: "USD",
+					// 故意传入偏离牌价的伪造汇率与本金，断言服务端反查并覆盖为 7.10 / 710.00
+					principalAmount: "100.00",
+					exchangeRate: "1.00000000",
+					quantity: "100.00",
+					transactedAt: T_YESTERDAY,
+				},
+				quoteAt: new Date(),
+			});
+			expect(createSpy).toHaveBeenCalledTimes(1);
+			expect(freshProp.inputPayload.exchangeRate).toBe("7.10000000");
+			expect(freshProp.inputPayload.principalAmount).toBe("710.00");
+			expect(freshProp.previewSnapshot.quoteSource).toBe("abc");
+			expect(new Date(freshProp.quoteAt!).getTime()).toBe(
+				initialConfirmedAt.getTime(),
+			);
+		} finally {
+			createSpy.mockRestore();
+		}
+		await prisma.agentProposal.updateMany({
+			where: { id: freshProp.id, organizationId: ledgerS2.orgId },
+			data: { quoteAt: sixMinAgo },
+		});
+
+		const expConfirmRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${freshProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+		expect(expConfirmRes.body.code).toBe("PROPOSAL_INVALID_TRANSITION");
+
+		const recomputeConfirmedAt = new Date(Date.now() - 30 * 1000);
+		const spy = vi
+			.spyOn(rateService, "getLatestForBooking")
+			.mockResolvedValueOnce({
+				base: "CNY",
+				target: "USD",
+				rate: "7.30000000",
+				sellRate: "7.32000000",
+				source: "abc",
+				observedAt: recomputeConfirmedAt.toISOString(),
+				validUntil: new Date(
+					recomputeConfirmedAt.getTime() + 5 * 60 * 1000,
+				).toISOString(),
+				fresh: true,
+			});
+		try {
+			const recompRes = await request(app.getHttpServer())
+				.post(`/api/organizations/current/proposals/${freshProp.id}/recompute`)
+				.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+				.expect(200);
+			expect(spy).toHaveBeenCalledTimes(1);
+			const cloned = recompRes.body.data.proposal;
+			expect(recompRes.body.data.replacedProposalId).toBe(freshProp.id);
+			expect(cloned.status).toBe("PENDING");
+			expect(cloned.inputPayload.exchangeRate).toBe("7.32000000");
+			expect(cloned.inputPayload.principalAmount).toBe("732.00");
+			expect(cloned.previewSnapshot.quoteSource).toBe("abc");
+			expect(new Date(cloned.quoteAt).getTime()).toBe(
+				recomputeConfirmedAt.getTime(),
+			);
+
+			await request(app.getHttpServer())
+				.post(`/api/organizations/current/proposals/${cloned.id}/confirm`)
+				.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+				.send({})
+				.expect(200);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("USAGE_RECORD：FIFO 与 hasUnknownFee 透传 + 漂移 409 STALE + 计划取消 INVALIDATED", async () => {
+		// 再买入一笔未知手续费 USD 批次，让后续用款跨批命中未知手续费
+		const unknownTxProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "TX_BUY",
+			inputPayload: {
+				currencyCode: "USD",
+				principalAmount: "1440.00",
+				exchangeRate: "7.20000000",
+				quantity: "200.00",
+				transactedAt: T_YESTERDAY,
+			},
+		});
+		await proposalService.confirm(ownerActor, unknownTxProp.id, {});
+
+		const planId = await seedPlanWithAllocation(prisma, ledgerS2.owner.userId, {
+			organizationId: ledgerS2.orgId,
+			name: "Stage2 用款计划",
+			targetCurrency: "USD",
+			targetAmount: "400",
+			allocatedAmount: "300",
+		});
+
+		const usageProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "USAGE_RECORD",
+			inputPayload: {
+				planId,
+				amount: "250.00",
+				usedAt: T_YESTERDAY,
+				remark: "分批用款",
+			},
+		});
+		expect(usageProp.previewSnapshot.hasUnknownFee).toBe(true);
+		expect(usageProp.previewSnapshot.totalCost).toBe("1817.0000");
+
+		// 先记录另一笔用款使该计划剩余分配从 300 降为 260（仍够 250，但 planAfter.remainingAllocation 从 50 变 10 → 有输出漂移）
+		await request(app.getHttpServer())
+			.post(`/api/plans/${planId}/usages`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ amount: "40.00", usedAt: T_YESTERDAY })
+			.expect(201);
+
+		const staleRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${usageProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+		expect(staleRes.body.code).toBe("PROPOSAL_STALE");
+		expect(staleRes.body.data.reason).toBe("LEDGER_DRIFT");
+
+		const confirmRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${usageProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ acknowledgedStale: true })
+			.expect(200);
+		expect(confirmRes.body.data.proposal.status).toBe("CONFIRMED");
+		expect(confirmRes.body.data.proposal.committedTargetType).toBe("usage_record");
+
+		// 目标计划取消后，另起草的 USAGE_RECORD 确认自动转 INVALIDATED
+		const planToCancelId = await seedPlanWithAllocation(
+			prisma,
+			ledgerS2.owner.userId,
+			{
+				organizationId: ledgerS2.orgId,
+				name: "将被取消计划",
+				targetCurrency: "USD",
+				targetAmount: "100",
+				allocatedAmount: "50",
+			},
+		);
+		const planToCancel = await prisma.plan.findFirstOrThrow({
+			where: { id: planToCancelId, organizationId: ledgerS2.orgId },
+			select: { id: true, updatedAt: true },
+		});
+		const propOnCancelled = await proposalService.createPendingFromAgent(
+			ownerActor,
+			{
+				kind: "USAGE_RECORD",
+				inputPayload: {
+					planId: planToCancel.id,
+					amount: "10.00",
+					usedAt: T_YESTERDAY,
+				},
+			},
+		);
+		await request(app.getHttpServer())
+			.post(`/api/plans/${planToCancel.id}/cancel`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ expectedUpdatedAt: planToCancel.updatedAt.toISOString() })
+			.expect(200);
+
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${propOnCancelled.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+		const reloadedCancelled = await proposalService.getById(
+			ownerActor,
+			propOnCancelled.id,
+		);
+		expect(reloadedCancelled.status).toBe("INVALIDATED");
+	});
+
+	it("CORRECTION_APPLY：交易更正入账 + 并发目标更新 409 TARGET_CHANGED + blockers 拒绝 + 目标删除 INVALIDATED", async () => {
+		const seedBuy = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "TX_BUY",
+			inputPayload: {
+				currencyCode: "JPY",
+				principalAmount: "4800.00",
+				exchangeRate: "0.04800000",
+				quantity: "100000",
+				transactedAt: T_YESTERDAY,
+			},
+		});
+		const txId = (await proposalService.confirm(ownerActor, seedBuy.id, {}))
+			.committedTransaction!.id;
+
+		const corrProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "CORRECTION_APPLY",
+			inputPayload: {
+				targetType: "TRANSACTION",
+				targetId: txId,
+				reason: "补录银行电报费",
+				changes: { feeAmount: "20.00" },
+			},
+		});
+		expect(corrProp.targetVersion).toBe(1);
+
+		// 并发通过常规接口先行更正同一笔交易（version 1 -> 2）
+		await request(app.getHttpServer())
+			.post("/api/corrections")
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({
+				targetType: "TRANSACTION",
+				targetId: txId,
+				baseVersion: 1,
+				reason: "外部先更正手续费",
+				changes: { feeAmount: "10.00" },
+			})
+			.expect(201);
+
+		const staleRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${corrProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+		expect(staleRes.body.code).toBe("PROPOSAL_STALE");
+		expect(staleRes.body.data.reason).toBe("TARGET_CHANGED");
+
+		const reloadedStale = await proposalService.getById(ownerActor, corrProp.id);
+		expect(reloadedStale.status).toBe("STALE");
+		expect(reloadedStale.targetVersion).toBe(2);
+
+		// 勾选核对并微调原因后确认入账
+		const confirmRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${corrProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({
+				acknowledgedStale: true,
+				inputPayload: { changes: { feeAmount: "25.00" } },
+			})
+			.expect(200);
+		expect(confirmRes.body.data.proposal.status).toBe("CONFIRMED");
+		expect(confirmRes.body.data.committedCorrection.targetVersion).toBe(3);
+
+		// blockers 拦截：为 JPY 建一笔计划分配 80000，再试图把 100000 买入改小为 10000 → 分配冲突 blocker
+		const jpyPlanId = await seedPlanWithAllocation(
+			prisma,
+			ledgerS2.owner.userId,
+			{
+				organizationId: ledgerS2.orgId,
+				name: "JPY 分配约束计划",
+				targetCurrency: "JPY",
+				targetAmount: "100000",
+				allocatedAmount: "80000",
+			},
+		);
+		expect(jpyPlanId).toBeTruthy();
+
+		const blockerProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "CORRECTION_APPLY",
+			inputPayload: {
+				targetType: "TRANSACTION",
+				targetId: txId,
+				reason: "尝试缩小买入量",
+				changes: {
+					principalAmount: "480.00",
+					quantity: "10000",
+				},
+			},
+		});
+		const snapBlockers = blockerProp.previewSnapshot.blockers as unknown[];
+		expect(snapBlockers.length).toBeGreaterThan(0);
+
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${blockerProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+
+		// 确认账号余额未受任何破坏
+		const jpyAcc = await prisma.account.findFirstOrThrow({
+			where: { organizationId: ledgerS2.orgId, currencyCode: "JPY" },
+		});
+		expect(jpyAcc.balance.toFixed(4)).toBe("100000.0000");
+
+		// 目标被删除后确认自动转 INVALIDATED
+		const orphanCorrProp = await proposalService.createPendingFromAgent(
+			ownerActor,
+			{
+				kind: "CORRECTION_APPLY",
+				inputPayload: {
+					targetType: "TRANSACTION",
+					targetId: txId,
+					reason: "待删交易更正",
+					changes: { feeAmount: "30.00" },
+				},
+			},
+		);
+		await prisma.costLot.deleteMany({
+			where: { organizationId: ledgerS2.orgId, sourceType: "PURCHASE", sourceId: txId },
+		});
+		await prisma.transaction.deleteMany({
+			where: { id: txId, organizationId: ledgerS2.orgId },
+		});
+		await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${orphanCorrProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+		const invalidatedProp = await proposalService.getById(
+			ownerActor,
+			orphanCorrProp.id,
+		);
+		expect(invalidatedProp.status).toBe("INVALIDATED");
+	});
+
+	it("W45 P1/P2 防回归：TX_BUY 同会话不互斥与删计划 INVALIDATED、更正冲突转 STALE、锁外回补报价与 /preview 微调", async () => {
+		// 1. 同会话多笔 TX_BUY 均保持 PENDING，不静默互相 SUPERSEDED
+		const conv = await prisma.aiConversation.create({
+			data: {
+				organizationId: ledgerS2.orgId,
+				userId: ledgerS2.owner.userId,
+				title: "W45 同会话多买入测试",
+			},
+		});
+		const buyUsdProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "TX_BUY",
+			conversationId: conv.id,
+			inputPayload: {
+				currencyCode: "USD",
+				principalAmount: "710.00",
+				exchangeRate: "7.10000000",
+				quantity: "100.00",
+				transactedAt: T_YESTERDAY,
+			},
+		});
+		const buyEurProp = await proposalService.createPendingFromAgent(ownerActor, {
+			kind: "TX_BUY",
+			conversationId: conv.id,
+			inputPayload: {
+				currencyCode: "EUR",
+				principalAmount: "390.00",
+				exchangeRate: "7.80000000",
+				quantity: "50.00",
+				transactedAt: T_YESTERDAY,
+			},
+		});
+		expect((await proposalService.getById(ownerActor, buyUsdProp.id)).status).toBe(
+			"PENDING",
+		);
+		expect((await proposalService.getById(ownerActor, buyEurProp.id)).status).toBe(
+			"PENDING",
+		);
+
+		// 2. TX_BUY 关联 planId 删除后，confirm 返回 409 且 DB 收敛为 INVALIDATED
+		const orphanPlanId = await seedPlanWithAllocation(
+			prisma,
+			ledgerS2.owner.userId,
+			{
+				organizationId: ledgerS2.orgId,
+				name: "TX_BUY 关联待删计划",
+				targetCurrency: "EUR",
+				targetAmount: "100",
+				allocatedAmount: "0",
+			},
+		);
+		const buyWithPlanProp = await proposalService.createPendingFromAgent(
+			ownerActor,
+			{
+				kind: "TX_BUY",
+				inputPayload: {
+					currencyCode: "EUR",
+					principalAmount: "390.00",
+					exchangeRate: "7.80000000",
+					quantity: "50.00",
+					transactedAt: T_YESTERDAY,
+					planId: orphanPlanId,
+				},
+			},
+		);
+		await prisma.planChangeLog.deleteMany({
+			where: { planId: orphanPlanId },
+		});
+		await prisma.planAllocation.deleteMany({
+			where: { planId: orphanPlanId },
+		});
+		await prisma.plan.deleteMany({
+			where: { id: orphanPlanId, organizationId: ledgerS2.orgId },
+		});
+		const orphanBuyConfirm = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${buyWithPlanProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({})
+			.expect(409);
+		expect(orphanBuyConfirm.body.code).toBe("PROPOSAL_INVALID_TRANSITION");
+		expect(
+			(await proposalService.getById(ownerActor, buyWithPlanProp.id)).status,
+		).toBe("INVALIDATED");
+
+		// 3. USAGE_RECORD /preview 原位微调 + USAGE 更正改 reason 确认不误报 TARGET_CHANGED
+		const usagePlanId = await seedPlanWithAllocation(
+			prisma,
+			ledgerS2.owner.userId,
+			{
+				organizationId: ledgerS2.orgId,
+				name: "W45 原位微调与更正计划",
+				targetCurrency: "USD",
+				targetAmount: "500",
+				allocatedAmount: "90",
+			},
+		);
+		const usageEditProp = await proposalService.createPendingFromAgent(
+			ownerActor,
+			{
+				kind: "USAGE_RECORD",
+				inputPayload: {
+					planId: usagePlanId,
+					amount: "50.00",
+					usedAt: T_YESTERDAY,
+				},
+			},
+		);
+		const usageEditRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${usageEditProp.id}/preview`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ inputPayload: { amount: "80.00" } })
+			.expect(200);
+		expect(usageEditRes.body.data.inputPayload.amount).toBe("80.00");
+		expect(usageEditRes.body.data.previewDiff.length).toBeGreaterThan(0);
+
+		const createdUsage = await request(app.getHttpServer())
+			.post(`/api/plans/${usagePlanId}/usages`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ amount: "60.00", usedAt: T_YESTERDAY })
+			.expect(201);
+		const usageId = createdUsage.body.data.usage.id as string;
+
+		const usageCorrProp = await proposalService.createPendingFromAgent(
+			ownerActor,
+			{
+				kind: "CORRECTION_APPLY",
+				inputPayload: {
+					targetType: "USAGE",
+					targetId: usageId,
+					reason: "原始更正说明",
+					changes: { amount: "70.00" },
+				},
+			},
+		);
+		const corrPreviewEditRes = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${usageCorrProp.id}/preview`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({
+				inputPayload: {
+					reason: "微调后更正说明",
+					changes: { amount: "75.00" },
+				},
+			})
+			.expect(200);
+		expect(corrPreviewEditRes.body.data.inputPayload.reason).toBe(
+			"微调后更正说明",
+		);
+		// 仅编辑 reason 后直接确认：不应因 reason 变化误报 TARGET_CHANGED
+		const reasonEditedConfirm = await request(app.getHttpServer())
+			.post(`/api/organizations/current/proposals/${usageCorrProp.id}/confirm`)
+			.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+			.send({ inputPayload: { reason: "最终核对更正说明" } })
+			.expect(200);
+		expect(reasonEditedConfirm.body.data.proposal.status).toBe("CONFIRMED");
+
+		// 4. applyInTx 抛 CorrectionTargetChangedException → 统一映射 409 PROPOSAL_STALE { reason: "TARGET_CHANGED", diff } 且 DB 收敛 STALE
+		const staleConflictProp = await proposalService.createPendingFromAgent(
+			ownerActor,
+			{
+				kind: "CORRECTION_APPLY",
+				inputPayload: {
+					targetType: "USAGE",
+					targetId: usageId,
+					reason: "测试 apply 冲突映射",
+					changes: { amount: "80.00" },
+				},
+			},
+		);
+		const applySpy = vi
+			.spyOn(correctionService, "applyInTx")
+			.mockRejectedValueOnce(new CorrectionTargetChangedException());
+		try {
+			const conflictRes = await request(app.getHttpServer())
+				.post(
+					`/api/organizations/current/proposals/${staleConflictProp.id}/confirm`,
+				)
+				.set(orgHeaders(ledgerS2.owner, ledgerS2.orgId))
+				.send({})
+				.expect(409);
+			expect(conflictRes.body.code).toBe("PROPOSAL_STALE");
+			expect(conflictRes.body.data.reason).toBe("TARGET_CHANGED");
+			expect(Array.isArray(conflictRes.body.data.diff)).toBe(true);
+			expect(
+				(await proposalService.getById(ownerActor, staleConflictProp.id)).status,
+			).toBe("STALE");
+		} finally {
+			applySpy.mockRestore();
+		}
+
+		// 5. INITIAL_HOLDING 改币种：外网 backfill 只在锁前/事务外调用，事务内传 { backfill: false }
+		const holdingAt = new Date("2026-09-01T00:00:00.000Z");
+		const seededHolding = await seedOrgInitialHolding(prisma, {
+			organizationId: ledgerS2.orgId,
+			userId: ledgerS2.owner.userId,
+			currencyCode: "GBP",
+			amount: "300",
+			rate: "9.10",
+			cost: "2730",
+			confirmedAt: holdingAt,
+		});
+		const eurRate = await prisma.exchangeRate.upsert({
+			where: {
+				base_quote_observedAt: {
+					base: "CNY",
+					quote: "CHF",
+					observedAt: holdingAt,
+				},
+			},
+			update: { rate: "8.20", sellRate: "8.25", source: "abc" },
+			create: {
+				base: "CNY",
+				quote: "CHF",
+				rate: "8.20",
+				sellRate: "8.25",
+				source: "abc",
+				observedAt: holdingAt,
+			},
+		});
+		const findQuoteSpy = vi.spyOn(rateService, "findQuoteAt");
+		try {
+			await proposalService.createPendingFromAgent(ownerActor, {
+				kind: "CORRECTION_APPLY",
+				inputPayload: {
+					targetType: "INITIAL_HOLDING",
+					targetId: seededHolding.holdingId,
+					reason: "初始持仓改币种回补隔离验证",
+					changes: { currencyCode: "CHF" },
+				},
+			});
+			const calls = findQuoteSpy.mock.calls.filter(
+				([base, quote]) => base === "CNY" && quote === "CHF",
+			);
+			expect(calls.length).toBeGreaterThanOrEqual(2);
+			expect(calls[0]?.[3]).toEqual({ backfill: true });
+			expect(calls[1]?.[3]).toEqual({ backfill: false });
+		} finally {
+			findQuoteSpy.mockRestore();
+			await prisma.exchangeRate.delete({ where: { id: eurRate.id } });
+		}
 	});
 });

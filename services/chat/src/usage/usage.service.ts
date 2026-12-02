@@ -50,6 +50,8 @@ import type {
 	PlanFundSummaryDto,
 	UsageDto,
 	UsageListRespDto,
+	UsagePreviewDto,
+	UsagePreviewLotSliceDto,
 } from "./dto/usage.dto";
 
 /**
@@ -162,6 +164,24 @@ interface CreateUsageTxResult {
 	allocation: PlanAllocation;
 }
 
+export interface UsageWriteTxOptions {
+	requestId?: string | null;
+	skipOrgLock?: boolean;
+	verifiedRole?: OrganizationRole;
+	agentRunId?: string | null;
+	auditDetailExtra?: Record<string, unknown>;
+	onDeniedRole?: (role: OrganizationRole) => void;
+}
+
+export type UsagePreviewDb = Pick<
+	Prisma.TransactionClient,
+	"account" | "plan" | "planAllocation" | "organizationSettings" | "$queryRaw"
+>;
+
+interface PreviewFifoLotRow extends FifoLotInput {
+	feeUnknown: boolean;
+}
+
 @Injectable()
 export class UsageService {
 	private readonly logger = new Logger(UsageService.name);
@@ -172,22 +192,177 @@ export class UsageService {
 	) {}
 
 	/**
+	 * 只读试算资金使用 FIFO 成本与计划影响（Stage 2 W45）：
+	 * 零副作用复用 usage-calculator 与 plan-calculator，强制透传 hasUnknownFee。
+	 */
+	async preview(
+		actor: ReadScope,
+		planId: string,
+		dto: CreateUsageDto,
+		db: UsagePreviewDb = this.prisma,
+	): Promise<UsagePreviewDto> {
+		const preferences = await resolveOrganizationPreferences(
+			db,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再试算使用",
+			);
+		}
+
+		const plan = await db.plan.findFirst({
+			where: { id: planId, ...orgWhere(actor) },
+		});
+		if (!plan) {
+			throw new UsagePlanNotFoundException();
+		}
+		assertParentChildSameOrg(plan.organizationId, actor.organizationId);
+		if (plan.status !== "ACTIVE") {
+			throw new UsagePlanInvalidTransitionException(
+				"仅进行中的计划可记录使用",
+			);
+		}
+		const currencyInfo = getCurrency(plan.targetCurrency);
+		if (!currencyInfo) {
+			throw new UsageInvalidParamsException(
+				`目标币种 ${plan.targetCurrency} 不在支持的 15 币种内`,
+			);
+		}
+
+		const amount = this.parseUsageAmount(dto.amount, currencyInfo.decimalPlaces);
+		const usedAt = this.parseUsedAt(dto.usedAt);
+		try {
+			assertUsedAtInRange(usedAt, new Date(), preferences.ledgerStartedAt);
+		} catch (error) {
+			if (error instanceof UsageCalcError) {
+				throw new UsageInvalidParamsException(error.message);
+			}
+			throw error;
+		}
+		const remark = this.parseRemark(dto.remark);
+
+		const allocation = await db.planAllocation.findUnique({
+			where: { planId },
+		});
+		if (!allocation) {
+			throw new UsagePlanNotFoundException();
+		}
+		const remainingAllocation = computeRemainingAllocation(
+			allocation.amount,
+			allocation.usedAmount,
+		);
+		if (remainingAllocation.lt(amount)) {
+			throw new UsageInsufficientAllocationException(remainingAllocation, amount);
+		}
+
+		const account = await db.account.findFirst({
+			where: {
+				organizationId: actor.organizationId,
+				currencyCode: plan.targetCurrency,
+			},
+			select: { balance: true },
+		});
+		const accountBalanceBefore = account?.balance ?? new Prisma.Decimal(0);
+		if (accountBalanceBefore.lt(amount)) {
+			throw new UsageInsufficientBalanceException(accountBalanceBefore, amount);
+		}
+
+		const lots = await db.$queryRaw<PreviewFifoLotRow[]>`
+			SELECT lot.id, lot.source_id AS "sourceId", lot.source_type AS "sourceType",
+				lot.remaining_qty AS "remainingQty", lot.unit_cost AS "unitCost",
+				lot.acquired_at AS "acquiredAt",
+				COALESCE(trade.created_at, holding.created_at, lot.created_at) AS "createdAt",
+				(lot.source_type = 'PURCHASE' AND trade.fee_amount IS NULL) AS "feeUnknown"
+			FROM cost_lots AS lot
+			LEFT JOIN transactions AS trade ON lot.source_type = 'PURCHASE'
+				AND trade.id = lot.source_id
+			LEFT JOIN initial_holdings AS holding ON lot.source_type = 'INITIAL'
+				AND holding.id = lot.source_id
+			WHERE lot.currency_code = ${plan.targetCurrency}
+				AND lot.organization_id = ${actor.organizationId}
+				AND lot.remaining_qty > 0
+		`;
+
+		let totalCost: Prisma.Decimal;
+		let allocatedSlices: {
+			lotId: string;
+			quantity: Prisma.Decimal;
+			cost: Prisma.Decimal;
+		}[];
+		try {
+			const result = allocateLotsFifo(
+				lots,
+				amount,
+				currencyInfo.decimalPlaces,
+			);
+			totalCost = result.totalCost;
+			allocatedSlices = result.slices;
+		} catch (error) {
+			if (error instanceof UsageLotShortageError) {
+				throw new UsageLotShortageException(
+					(error.data?.lotRemaining as Prisma.Decimal) ??
+						new Prisma.Decimal(0),
+					amount,
+				);
+			}
+			throw error;
+		}
+
+		const lotById = new Map(lots.map((lot) => [lot.id, lot]));
+		const slices: UsagePreviewLotSliceDto[] = allocatedSlices.map((slice) => {
+			const lot = lotById.get(slice.lotId);
+			if (!lot) {
+				throw new Error(`FIFO 预览映射缺失批次 ${slice.lotId}`);
+			}
+			const remainingBefore = new Prisma.Decimal(lot.remainingQty);
+			const unitCost = new Prisma.Decimal(lot.unitCost);
+			const acquiredAt =
+				lot.acquiredAt instanceof Date
+					? lot.acquiredAt
+					: new Date(lot.acquiredAt);
+			return {
+				lotId: slice.lotId,
+				sourceType: lot.sourceType,
+				sourceId: lot.sourceId,
+				acquiredAt: acquiredAt.toISOString(),
+				unitCost: unitCost.toFixed(10),
+				remainingBefore: remainingBefore.toFixed(4),
+				quantity: slice.quantity.toFixed(4),
+				remainingAfter: remainingBefore.sub(slice.quantity).toFixed(4),
+				cost: slice.cost.toFixed(4),
+				feeUnknown: Boolean(lot.feeUnknown),
+			};
+		});
+		const hasUnknownFee = slices.some((s) => s.feeUnknown);
+
+		const planBefore = this.toFundSummary(plan, allocation);
+		const planAfter = this.toFundSummary(plan, {
+			...allocation,
+			usedAmount: allocation.usedAmount.add(amount),
+		});
+
+		return {
+			planId,
+			planName: plan.name,
+			currencyCode: plan.targetCurrency,
+			baseCurrency: preferences.baseCurrency,
+			amount: amount.toFixed(4),
+			usedAt: usedAt.toISOString(),
+			remark,
+			totalCost: totalCost.toFixed(4),
+			hasUnknownFee,
+			slices,
+			accountBalanceBefore: accountBalanceBefore.toFixed(4),
+			accountBalanceAfter: accountBalanceBefore.sub(amount).toFixed(4),
+			planBefore,
+			planAfter,
+		};
+	}
+
+	/**
 	 * 记录使用（POST /api/plans/:id/usages，方案 §3.1 五步事务 / ToB R1 W24）：
-	 * 组织共享账本——同组织全量活跃 CostLot 构成同一个 FIFO 池，成员 A 买入的批次
-	 * 可被成员 B 的使用记录消耗；金额全程 Decimal，批次与账户只按组织维度取用。
-	 * 交互式事务——
-	 * ⓪ lockOrganizationForActor 重读最新角色并复验 usage.create（锁等降权 → 403 + DENIED 审计）
-	 * ① resolveOrganizationPreferences 解析组织建账态（409）与记账起点
-	 * ② lockOrgPlanAccount 锁组织账本账户 → FOR UPDATE 锁目标 Plan 行（跨组织 / 不存在 → 404）
-	 * ③ $executeRaw 条件扣分配（WHERE used + amt <= amount，列间比较单语句原子）
-	 * ④ 组织账户条件扣余额（WHERE balance >= amt）
-	 * ⑤ usageRecord.create（version = 1，organizationId + createdById）
-	 * ⑥ 同组织全量剩余批次 → 内存 FIFO 排序分摊（usage-calculator 纯函数）
-	 * ⑦ usageLotAllocation.createMany + costLot 逐批递减 remainingQty
-	 * ⑧ 同事务写入 usage.create 审计日志（审计失败整单回滚）
-	 * 任一步失败整体回滚，绝不留半条记录（需求 §7 中途中断）。
-	 * READ COMMITTED 下条件更新基于最新已提交行重估 WHERE，行数 0 即失败回滚，
-	 * 与 plan.service complete/cancel 的 updateMany 先例同构（并发权威防线）。
+	 * 交互式事务委托 createInTx 执行并写审计。
 	 */
 	async create(
 		actor: ActorContext,
@@ -198,195 +373,14 @@ export class UsageService {
 		let deniedRole: OrganizationRole = actor.role;
 		let result: CreateUsageTxResult;
 		try {
-			result = await this.prisma.$transaction(async (tx) => {
-				const latestRole = await lockOrganizationForActor(tx, actor);
-				if (!can(latestRole, "usage.create")) {
-					deniedRole = latestRole;
-					throw new PermissionDeniedException();
-				}
-
-				const preferences = await resolveOrganizationPreferences(
-					tx,
-					actor.organizationId,
-				);
-				if (!preferences) {
-					throw new OnboardingNotCompletedException(
-						"尚未完成首次设置，请先前往 /onboarding 完成建账后再记录使用",
-					);
-				}
-
-				const context = await this.loadPlanContext(tx, actor, planId);
-				const amount = this.parseUsageAmount(dto.amount, context.decimalPlaces);
-				const usedAt = this.parseUsedAt(dto.usedAt);
-				try {
-					assertUsedAtInRange(usedAt, new Date(), preferences.ledgerStartedAt);
-				} catch (error) {
-					if (error instanceof UsageCalcError) {
-						throw new UsageInvalidParamsException(error.message);
-					}
-					throw error;
-				}
-				const remark = this.parseRemark(dto.remark);
-
-				// ③ 条件扣分配：列间比较（used + amt <= amount）Prisma updateMany 无法表达，
-				// 单条 UPDATE 原子完成「检查 + 扣减」；updated_at 手动刷新（绕过 @updatedAt）
-				const allocationUpdated = await tx.$executeRaw`
-					UPDATE "plan_allocations"
-					SET "used_amount" = "used_amount" + ${amount}, "updated_at" = NOW()
-					WHERE "plan_id" = ${planId} AND "used_amount" + ${amount} <= "amount"`;
-				if (allocationUpdated === 0) {
-					const allocation = await tx.planAllocation.findUnique({
-						where: { planId },
-					});
-					const remainingAllocation = allocation
-						? computeRemainingAllocation(
-								allocation.amount,
-								allocation.usedAmount,
-							)
-						: new Prisma.Decimal(0);
-					throw new UsageInsufficientAllocationException(
-						remainingAllocation,
-						amount,
-					);
-				}
-
-				// ④ 条件扣余额（列对常量，原生 updateMany 表达；恒等式下不应失败，防御兜底）。
-				// 组织内同币种账户唯一，扣减只按组织维度命中——成员 B 的使用扣的是组织余额，
-				// 不是某个成员的私有行。
-				const balanceUpdated = await tx.account.updateMany({
-					where: {
-						organizationId: actor.organizationId,
-						currencyCode: context.currencyCode,
-						balance: { gte: amount },
+			result = await this.prisma.$transaction((tx) =>
+				this.createUsageTx(tx, actor, planId, dto, {
+					requestId,
+					onDeniedRole: (role) => {
+						deniedRole = role;
 					},
-					data: { balance: { decrement: amount } },
-				});
-				if (balanceUpdated.count === 0) {
-					const account = await tx.account.findFirst({
-						where: {
-							organizationId: actor.organizationId,
-							currencyCode: context.currencyCode,
-						},
-					});
-					throw new UsageInsufficientBalanceException(
-						account?.balance ?? new Prisma.Decimal(0),
-						amount,
-					);
-				}
-
-				// ⑤ 落使用记录（version = 1，M8 更正预留；createdById = 记录人，仅审计用）
-				const usage = await tx.usageRecord.create({
-					data: {
-						organizationId: actor.organizationId,
-						createdById: actor.userId,
-						planId,
-						currencyCode: context.currencyCode,
-						amount,
-						usedAt,
-						remark,
-						version: 1,
-					},
-				});
-
-				// ⑥ 批次重建会刷新批次时间与 ID，FIFO 沿用来源记录的首录键。
-				// 跨成员共享 FIFO 池：组织内全部活跃批次构成同一个池；
-				// 严禁按 userId 过滤批次——否则成员 B 记使用时看不到成员 A 的买入。
-				const lots = await tx.$queryRaw<FifoLotInput[]>`
-					SELECT lot.id, lot.source_id AS "sourceId", lot.source_type AS "sourceType",
-						lot.remaining_qty AS "remainingQty", lot.unit_cost AS "unitCost",
-						lot.acquired_at AS "acquiredAt",
-						COALESCE(trade.created_at, holding.created_at, lot.created_at) AS "createdAt"
-					FROM cost_lots AS lot
-					LEFT JOIN transactions AS trade ON lot.source_type = 'PURCHASE'
-						AND trade.id = lot.source_id
-					LEFT JOIN initial_holdings AS holding ON lot.source_type = 'INITIAL'
-						AND holding.id = lot.source_id
-					WHERE lot.currency_code = ${context.currencyCode}
-						AND lot.organization_id = ${actor.organizationId}
-						AND lot.remaining_qty > 0
-				`;
-				let totalCost: Prisma.Decimal;
-				let slices: {
-					lotId: string;
-					quantity: Prisma.Decimal;
-					cost: Prisma.Decimal;
-				}[];
-				try {
-					const allocation = allocateLotsFifo(
-						lots,
-						amount,
-						context.decimalPlaces,
-					);
-					totalCost = allocation.totalCost;
-					slices = allocation.slices;
-				} catch (error) {
-					if (error instanceof UsageLotShortageError) {
-						// 数据异常防御：批次剩余量合计 < 需求量，宁可拒绝不可错账
-						throw new UsageLotShortageException(
-							(error.data?.lotRemaining as Prisma.Decimal) ??
-								new Prisma.Decimal(0),
-							amount,
-						);
-					}
-					throw error;
-				}
-
-				// ⑦ 写分摊明细 + 逐批递减 remainingQty（同事务，任一失败整体回滚）
-				await tx.usageLotAllocation.createMany({
-					data: slices.map((slice) => ({
-						usageId: usage.id,
-						lotId: slice.lotId,
-						quantity: slice.quantity,
-						cost: slice.cost,
-					})),
-				});
-				for (const slice of slices) {
-					// @org-scope-exempt: post-lock 主键更新（cost_lots 已在同事务 lockOrgPlanAccount 后按 organizationId 过滤取出）
-					await tx.costLot.update({
-						where: { id: slice.lotId },
-						data: { remainingQty: { decrement: slice.quantity } },
-					});
-				}
-
-				// 资金面快照（事务内已扣减的最新值，前端一次往返刷新进度区）
-				const [freshPlan, freshAllocation] = await Promise.all([
-					// @org-scope-exempt: post-lock 主键重读（loadPlanContext 已按 lockOrgPlanRow + orgWhere 锁定并校验计划归属）
-					tx.plan.findUnique({ where: { id: planId } }),
-					tx.planAllocation.findUnique({ where: { planId } }),
-				]);
-				if (!freshPlan || !freshAllocation) {
-					// 创建事务保证 1:1，此处防御性兜底（触发即整体回滚）
-					throw new UsagePlanNotFoundException();
-				}
-
-				// ⑧ 同事务审计（§13.1：审计写失败 = 本次记账失败，不留「账已改但不知道谁改的」）
-				await this.auditService.recordInTx(tx, {
-					organizationId: actor.organizationId,
-					actorUserId: actor.userId,
-					actorType: "USER",
-					action: "usage.create",
-					targetType: "usage_record",
-					targetId: usage.id,
-					result: "SUCCESS",
-					requestId: requestId ?? null,
-					detail: {
-						planId,
-						currencyCode: usage.currencyCode,
-						amount: usage.amount.toFixed(4),
-						usedAt: usage.usedAt.toISOString(),
-						totalCost: totalCost.toFixed(4),
-						lotCount: slices.length,
-					},
-				});
-
-				return {
-					usage,
-					totalCost,
-					sliceCount: slices.length,
-					plan: freshPlan,
-					allocation: freshAllocation,
-				} satisfies CreateUsageTxResult;
-			});
+				}),
+			);
 		} catch (error) {
 			if (error instanceof PermissionDeniedException) {
 				await this.recordDeniedAudit(actor, deniedRole, requestId);
@@ -404,6 +398,226 @@ export class UsageService {
 			usage: this.toUsageDto(result.usage, result.totalCost),
 			plan: this.toFundSummary(result.plan, result.allocation),
 		};
+	}
+
+	/**
+	 * 事务内记录使用（供 create 与 ProposalService.confirm 单事务原子调用）：
+	 * 当 options.skipOrgLock=true 时须传入锁内已重读的 verifiedRole。
+	 */
+	async createInTx(
+		tx: Prisma.TransactionClient,
+		actor: ActorContext,
+		planId: string,
+		dto: CreateUsageDto,
+		options: UsageWriteTxOptions = {},
+	): Promise<CreateUsageRespDto> {
+		const result = await this.createUsageTx(tx, actor, planId, dto, options);
+		return {
+			usage: this.toUsageDto(result.usage, result.totalCost),
+			plan: this.toFundSummary(result.plan, result.allocation),
+		};
+	}
+
+	private async createUsageTx(
+		tx: Prisma.TransactionClient,
+		actor: ActorContext,
+		planId: string,
+		dto: CreateUsageDto,
+		options: UsageWriteTxOptions,
+	): Promise<CreateUsageTxResult> {
+		const requestId = options.requestId ?? null;
+		const latestRole =
+			options.skipOrgLock && options.verifiedRole
+				? options.verifiedRole
+				: await lockOrganizationForActor(tx, actor);
+		if (!can(latestRole, "usage.create")) {
+			options.onDeniedRole?.(latestRole);
+			throw new PermissionDeniedException();
+		}
+
+		const preferences = await resolveOrganizationPreferences(
+			tx,
+			actor.organizationId,
+		);
+		if (!preferences) {
+			throw new OnboardingNotCompletedException(
+				"尚未完成首次设置，请先前往 /onboarding 完成建账后再记录使用",
+			);
+		}
+
+		const context = await this.loadPlanContext(tx, actor, planId);
+		const amount = this.parseUsageAmount(dto.amount, context.decimalPlaces);
+		const usedAt = this.parseUsedAt(dto.usedAt);
+		try {
+			assertUsedAtInRange(usedAt, new Date(), preferences.ledgerStartedAt);
+		} catch (error) {
+			if (error instanceof UsageCalcError) {
+				throw new UsageInvalidParamsException(error.message);
+			}
+			throw error;
+		}
+		const remark = this.parseRemark(dto.remark);
+
+		// ③ 条件扣分配：列间比较（used + amt <= amount）Prisma updateMany 无法表达，
+		// 单条 UPDATE 原子完成「检查 + 扣减」；updated_at 手动刷新（绕过 @updatedAt）
+		const allocationUpdated = await tx.$executeRaw`
+			UPDATE "plan_allocations"
+			SET "used_amount" = "used_amount" + ${amount}, "updated_at" = NOW()
+			WHERE "plan_id" = ${planId} AND "used_amount" + ${amount} <= "amount"`;
+		if (allocationUpdated === 0) {
+			const allocation = await tx.planAllocation.findUnique({
+				where: { planId },
+			});
+			const remainingAllocation = allocation
+				? computeRemainingAllocation(
+						allocation.amount,
+						allocation.usedAmount,
+					)
+				: new Prisma.Decimal(0);
+			throw new UsageInsufficientAllocationException(
+				remainingAllocation,
+				amount,
+			);
+		}
+
+		// ④ 条件扣余额（列对常量，原生 updateMany 表达；恒等式下不应失败，防御兜底）。
+		// 组织内同币种账户唯一，扣减只按组织维度命中——成员 B 的使用扣的是组织余额，
+		// 不是某个成员的私有行。
+		const balanceUpdated = await tx.account.updateMany({
+			where: {
+				organizationId: actor.organizationId,
+				currencyCode: context.currencyCode,
+				balance: { gte: amount },
+			},
+			data: { balance: { decrement: amount } },
+		});
+		if (balanceUpdated.count === 0) {
+			const account = await tx.account.findFirst({
+				where: {
+					organizationId: actor.organizationId,
+					currencyCode: context.currencyCode,
+				},
+			});
+			throw new UsageInsufficientBalanceException(
+				account?.balance ?? new Prisma.Decimal(0),
+				amount,
+			);
+		}
+
+		// ⑤ 落使用记录（version = 1，M8 更正预留；createdById = 记录人，仅审计用）
+		const usage = await tx.usageRecord.create({
+			data: {
+				organizationId: actor.organizationId,
+				createdById: actor.userId,
+				planId,
+				currencyCode: context.currencyCode,
+				amount,
+				usedAt,
+				remark,
+				version: 1,
+			},
+		});
+
+		// ⑥ 批次重建会刷新批次时间与 ID，FIFO 沿用来源记录的首录键。
+		// 跨成员共享 FIFO 池：组织内全部活跃批次构成同一个池；
+		// 严禁按 userId 过滤批次——否则成员 B 记使用时看不到成员 A 的买入。
+		const lots = await tx.$queryRaw<FifoLotInput[]>`
+			SELECT lot.id, lot.source_id AS "sourceId", lot.source_type AS "sourceType",
+				lot.remaining_qty AS "remainingQty", lot.unit_cost AS "unitCost",
+				lot.acquired_at AS "acquiredAt",
+				COALESCE(trade.created_at, holding.created_at, lot.created_at) AS "createdAt"
+			FROM cost_lots AS lot
+			LEFT JOIN transactions AS trade ON lot.source_type = 'PURCHASE'
+				AND trade.id = lot.source_id
+			LEFT JOIN initial_holdings AS holding ON lot.source_type = 'INITIAL'
+				AND holding.id = lot.source_id
+			WHERE lot.currency_code = ${context.currencyCode}
+				AND lot.organization_id = ${actor.organizationId}
+				AND lot.remaining_qty > 0
+		`;
+		let totalCost: Prisma.Decimal;
+		let slices: {
+			lotId: string;
+			quantity: Prisma.Decimal;
+			cost: Prisma.Decimal;
+		}[];
+		try {
+			const allocation = allocateLotsFifo(
+				lots,
+				amount,
+				context.decimalPlaces,
+			);
+			totalCost = allocation.totalCost;
+			slices = allocation.slices;
+		} catch (error) {
+			if (error instanceof UsageLotShortageError) {
+				// 数据异常防御：批次剩余量合计 < 需求量，宁可拒绝不可错账
+				throw new UsageLotShortageException(
+					(error.data?.lotRemaining as Prisma.Decimal) ??
+						new Prisma.Decimal(0),
+					amount,
+				);
+			}
+			throw error;
+		}
+
+		// ⑦ 写分摊明细 + 逐批递减 remainingQty（同事务，任一失败整体回滚）
+		await tx.usageLotAllocation.createMany({
+			data: slices.map((slice) => ({
+				usageId: usage.id,
+				lotId: slice.lotId,
+				quantity: slice.quantity,
+				cost: slice.cost,
+			})),
+		});
+		for (const slice of slices) {
+			// @org-scope-exempt: post-lock 主键更新（cost_lots 已在同事务 lockOrgPlanAccount 后按 organizationId 过滤取出）
+			await tx.costLot.update({
+				where: { id: slice.lotId },
+				data: { remainingQty: { decrement: slice.quantity } },
+			});
+		}
+
+		// 资金面快照（事务内已扣减的最新值，前端一次往返刷新进度区）
+		const [freshPlan, freshAllocation] = await Promise.all([
+			// @org-scope-exempt: post-lock 主键重读（loadPlanContext 已按 lockOrgPlanRow + orgWhere 锁定并校验计划归属）
+			tx.plan.findUnique({ where: { id: planId } }),
+			tx.planAllocation.findUnique({ where: { planId } }),
+		]);
+		if (!freshPlan || !freshAllocation) {
+			// 创建事务保证 1:1，此处防御性兜底（触发即整体回滚）
+			throw new UsagePlanNotFoundException();
+		}
+
+		// ⑧ 同事务审计（§13.1：审计写失败 = 本次记账失败，不留「账已改但不知道谁改的」）
+		await this.auditService.recordInTx(tx, {
+			organizationId: actor.organizationId,
+			actorUserId: actor.userId,
+			actorType: "USER",
+			action: "usage.create",
+			targetType: "usage_record",
+			targetId: usage.id,
+			result: "SUCCESS",
+			requestId,
+			agentRunId: options.agentRunId ?? null,
+			detail: {
+				planId,
+				currencyCode: usage.currencyCode,
+				amount: usage.amount.toFixed(4),
+				usedAt: usage.usedAt.toISOString(),
+				totalCost: totalCost.toFixed(4),
+				lotCount: slices.length,
+				...(options.auditDetailExtra ?? {}),
+			},
+		});
+
+		return {
+			usage,
+			totalCost,
+			sliceCount: slices.length,
+			plan: freshPlan,
+			allocation: freshAllocation,
+		} satisfies CreateUsageTxResult;
 	}
 
 	/**

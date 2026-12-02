@@ -26,6 +26,11 @@ export const STAGE1_IMPLEMENTED_PROPOSAL_KINDS = [
 export type Stage1ProposalKind =
 	(typeof STAGE1_IMPLEMENTED_PROPOSAL_KINDS)[number];
 
+/** Stage 2 起全 5 类账本提案均已开放生命周期与确认入账 */
+export const IMPLEMENTED_PROPOSAL_KINDS = PROPOSAL_KINDS;
+
+export type ImplementedProposalKind = ProposalKind;
+
 export const PROPOSAL_STATUSES = [
 	"PENDING",
 	"STALE",
@@ -70,6 +75,7 @@ export interface ProposalFieldDiffItem {
 const ACTIVE_STATUS_SET = new Set<string>(ACTIVE_PROPOSAL_STATUSES);
 const TERMINAL_STATUS_SET = new Set<string>(TERMINAL_PROPOSAL_STATUSES);
 const STAGE1_KIND_SET = new Set<string>(STAGE1_IMPLEMENTED_PROPOSAL_KINDS);
+const IMPLEMENTED_KIND_SET = new Set<string>(IMPLEMENTED_PROPOSAL_KINDS);
 
 export function isProposalKind(value: string): value is ProposalKind {
 	return (PROPOSAL_KINDS as readonly string[]).includes(value);
@@ -79,6 +85,12 @@ export function isStage1ProposalKind(
 	value: string,
 ): value is Stage1ProposalKind {
 	return STAGE1_KIND_SET.has(value);
+}
+
+export function isImplementedProposalKind(
+	value: string,
+): value is ImplementedProposalKind {
+	return IMPLEMENTED_KIND_SET.has(value);
 }
 
 export function isActiveProposalStatus(status: string): boolean {
@@ -107,8 +119,11 @@ export function requiredPermissionForKind(kind: ProposalKind): Permission {
 
 /**
  * 构建同会话连续微调的幂等替代键（supersedeKey）：
- * - 有绑定具体目标（如 PLAN_ADJUST 的 planId）：conv:<convId>:<kind>:<targetId>
- * - 无绑定目标（如 PLAN_CREATE）：conv:<convId>:<kind>
+ * - 有绑定具体目标（PLAN_ADJUST 的 planId / USAGE_RECORD 的 planId / CORRECTION_APPLY 的 targetId）：
+ *   `conv:<convId>:<kind>:<targetId>`
+ * - 买入记录（TX_BUY）：按逐笔区分量（币种:数量:本金）构建 `conv:<convId>:TX_BUY:<discriminator>`；
+ *   若缺省区分量返回 null，避免同会话多笔不同买入草稿互相静默作废（W45 P1-4）；
+ * - 无绑定目标（PLAN_CREATE）：`conv:<convId>:<kind>`
  * - 非会话直接构建：null
  */
 export function buildSupersedeKey(
@@ -119,7 +134,15 @@ export function buildSupersedeKey(
 	const conv = conversationId?.trim();
 	if (!conv) return null;
 	const target = targetId?.trim();
-	if (kind === "PLAN_ADJUST" && target) {
+	if (kind === "TX_BUY") {
+		return target ? `conv:${conv}:TX_BUY:${target}` : null;
+	}
+	if (
+		(kind === "PLAN_ADJUST" ||
+			kind === "USAGE_RECORD" ||
+			kind === "CORRECTION_APPLY") &&
+		target
+	) {
 		return `conv:${conv}:${kind}:${target}`;
 	}
 	return `conv:${conv}:${kind}`;
@@ -180,6 +203,22 @@ export function areRevisionsEqual(
 	return true;
 }
 
+function canonicalJsonString(value: unknown): string {
+	if (value === undefined) return "null";
+	if (value === null || typeof value !== "object") {
+		return JSON.stringify(value);
+	}
+	if (Array.isArray(value)) {
+		return `[${value.map((item) => canonicalJsonString(item)).join(",")}]`;
+	}
+	const entries = Object.entries(value as Record<string, unknown>)
+		.filter(([, v]) => v !== undefined)
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	return `{${entries
+		.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonString(v)}`)
+		.join(",")}}`;
+}
+
 function normalizeComparableValue(field: string, value: unknown): string {
 	if (value === undefined || value === null) return "";
 	if (typeof value === "boolean") return value ? "true" : "false";
@@ -193,7 +232,11 @@ function normalizeComparableValue(field: string, value: unknown): string {
 			field === "targetAmount" ||
 			field === "allocatedAmount" ||
 			field === "newTargetAmount" ||
-			field === "newAllocAmount"
+			field === "newAllocAmount" ||
+			field === "principalAmount" ||
+			field === "feeAmount" ||
+			field === "quantity" ||
+			field === "amount"
 		) {
 			try {
 				const dec = new Prisma.Decimal(trimmed);
@@ -202,7 +245,20 @@ function normalizeComparableValue(field: string, value: unknown): string {
 				// fallback raw trimmed string
 			}
 		}
-		if (field === "expectUseDate" || field === "startDate") {
+		if (field === "exchangeRate") {
+			try {
+				const dec = new Prisma.Decimal(trimmed);
+				if (dec.isFinite()) return dec.toFixed(8);
+			} catch {
+				// fallback raw trimmed string
+			}
+		}
+		if (
+			field === "expectUseDate" ||
+			field === "startDate" ||
+			field === "transactedAt" ||
+			field === "usedAt"
+		) {
 			if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
 				return `${trimmed}T00:00:00.000Z`;
 			}
@@ -219,7 +275,7 @@ function normalizeComparableValue(field: string, value: unknown): string {
 		}
 		return trimmed;
 	}
-	return JSON.stringify(value);
+	return canonicalJsonString(value);
 }
 
 const EDITABLE_INPUT_FIELDS = [
@@ -234,6 +290,21 @@ const EDITABLE_INPUT_FIELDS = [
 	"newTargetAmount",
 	"newAllocAmount",
 	"confirmReopen",
+	// TX_BUY
+	"currencyCode",
+	"principalAmount",
+	"exchangeRate",
+	"quantity",
+	"feeAmount",
+	"transactedAt",
+	"planId",
+	// USAGE_RECORD
+	"amount",
+	"usedAt",
+	"remark",
+	// CORRECTION_APPLY
+	"reason",
+	"changes",
 ] as const;
 
 /** 计算用户原位微调前后 inputPayload 字段差异 */
@@ -338,6 +409,180 @@ function extractSnapshotMetricMap(
 				field: "impact.newSchedule",
 				label: "新排期批次",
 				value: canonicalScheduleDigest(schedule),
+			},
+		];
+	}
+
+	if (kind === "TX_BUY") {
+		return [
+			{
+				field: "currencyCode",
+				label: "买入币种",
+				value: String(snapshot.currencyCode ?? ""),
+			},
+			{
+				field: "quantity",
+				label: "到账外币数量",
+				value: String(snapshot.quantity ?? ""),
+			},
+			{
+				field: "principalAmount",
+				label: "本金金额",
+				value: String(snapshot.principalAmount ?? ""),
+			},
+			{
+				field: "feeAmount",
+				label: "手续费",
+				value: snapshot.feeAmount === null ? "null" : String(snapshot.feeAmount ?? ""),
+			},
+			{
+				field: "totalCost",
+				label: "总成本",
+				value: snapshot.totalCost === null ? "null" : String(snapshot.totalCost ?? ""),
+			},
+			{
+				field: "exchangeRate",
+				label: "采用汇率",
+				value: String(snapshot.exchangeRate ?? ""),
+			},
+			{
+				field: "unitCost",
+				label: "单位成本",
+				value: String(snapshot.unitCost ?? ""),
+			},
+			{
+				field: "planId",
+				label: "关联计划",
+				value: snapshot.planId === null ? "null" : String(snapshot.planId ?? ""),
+			},
+			{
+				field: "balanceBefore",
+				label: "记入前余额",
+				value: String(snapshot.balanceBefore ?? ""),
+			},
+			{
+				field: "balanceAfter",
+				label: "记入后余额",
+				value: String(snapshot.balanceAfter ?? ""),
+			},
+		];
+	}
+
+	if (kind === "USAGE_RECORD") {
+		const planAfter = asRecord(snapshot.planAfter);
+		const slices = Array.isArray(snapshot.slices) ? snapshot.slices : [];
+		const canonicalSlices = slices.map((item) => {
+			const rec = asRecord(item);
+			return {
+				lotId: String(rec.lotId ?? ""),
+				quantity: String(rec.quantity ?? ""),
+				cost: String(rec.cost ?? ""),
+				feeUnknown: Boolean(rec.feeUnknown),
+			};
+		});
+		return [
+			{
+				field: "planId",
+				label: "所属计划",
+				value: String(snapshot.planId ?? ""),
+			},
+			{
+				field: "currencyCode",
+				label: "币种",
+				value: String(snapshot.currencyCode ?? ""),
+			},
+			{
+				field: "amount",
+				label: "本次用款金额",
+				value: String(snapshot.amount ?? ""),
+			},
+			{
+				field: "totalCost",
+				label: "FIFO 分摊成本",
+				value: String(snapshot.totalCost ?? ""),
+			},
+			{
+				field: "hasUnknownFee",
+				label: "是否含未知手续费批次",
+				value: String(Boolean(snapshot.hasUnknownFee)),
+			},
+			{
+				field: "accountBalanceBefore",
+				label: "记入前账户余额",
+				value: String(snapshot.accountBalanceBefore ?? ""),
+			},
+			{
+				field: "accountBalanceAfter",
+				label: "记入后账户余额",
+				value: String(snapshot.accountBalanceAfter ?? ""),
+			},
+			{
+				field: "planAfter.remainingAllocation",
+				label: "记入后计划剩余分配",
+				value: String(planAfter.remainingAllocation ?? ""),
+			},
+			{
+				field: "planAfter.gap",
+				label: "记入后计划缺口",
+				value: String(planAfter.gap ?? ""),
+			},
+			{
+				field: "slices",
+				label: "FIFO 批次扣减明细",
+				value: JSON.stringify(canonicalSlices),
+			},
+		];
+	}
+
+	if (kind === "CORRECTION_APPLY") {
+		const impacts = asRecord(snapshot.impacts);
+		const holdingQuote = asRecord(snapshot.holdingQuote);
+		const blockers = Array.isArray(snapshot.blockers) ? snapshot.blockers : [];
+		return [
+			{
+				field: "targetType",
+				label: "更正目标类型",
+				value: String(snapshot.targetType ?? ""),
+			},
+			{
+				field: "targetId",
+				label: "更正目标记录",
+				value: String(snapshot.targetId ?? ""),
+			},
+			{
+				field: "diff",
+				label: "字段前后对照",
+				value: canonicalJsonString(snapshot.diff ?? []),
+			},
+			{
+				field: "impacts.balances",
+				label: "账户余额影响",
+				value: canonicalJsonString(impacts.balances ?? []),
+			},
+			{
+				field: "impacts.allocations",
+				label: "计划分配影响",
+				value: canonicalJsonString(impacts.allocations ?? []),
+			},
+			{
+				field: "impacts.costs",
+				label: "使用成本影响",
+				value: canonicalJsonString(impacts.costs ?? []),
+			},
+			{
+				field: "impacts.warnings",
+				label: "费用与重放提醒",
+				value: canonicalJsonString(impacts.warnings ?? []),
+			},
+			{
+				field: "blockers",
+				label: "阻塞冲突项",
+				value: canonicalJsonString(blockers),
+			},
+			{
+				field: "holdingQuote.confirmationKey",
+				label: "初始持仓重算报价键",
+				value: String(holdingQuote.confirmationKey ?? ""),
 			},
 		];
 	}
