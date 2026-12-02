@@ -420,7 +420,8 @@ export class E2eFakeAgentChatModel extends BaseChatModel {
 
 export function createLlmFactory(config: AiRuntimeConfig): AiLlmFactory {
 	if (config.e2eFakeStream) {
-		return () => new E2eFakeAgentChatModel(config.e2eFakeIntervalMs);
+		// 延迟步进已前移至 AiAgentService「先检后吐」输出层，图内假模型 0ms 缓冲避免占用先检窗口
+		return () => new E2eFakeAgentChatModel(0);
 	}
 	return (modelKey: string) => {
 		const modelConfig = resolveChatModelConfig(modelKey);

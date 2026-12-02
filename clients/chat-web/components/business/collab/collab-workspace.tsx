@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Info, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
@@ -75,7 +75,7 @@ export function CollabWorkspace() {
 
 	const [mobilePane, setMobilePane] = useState<"chat" | "stage">("chat");
 	const [contextDismissed, setContextDismissed] = useState(false);
-	const [lastSentPrompt, setLastSentPrompt] = useState<string | null>(null);
+	const lastSentPrompt = chat.lastSentPrompt ?? null;
 
 	const isAiUnavailable = isAiServiceUnavailableError(conversations.error);
 	const aiUnavailableCode =
@@ -88,9 +88,21 @@ export function CollabWorkspace() {
 	const canDraft = !capsLoading && can("agent.draft");
 	const isOnboarded = currentOrg?.onboardingCompleted === true;
 
-	const proposals = proposalListQuery.data?.items ?? [];
+	const proposals = useMemo(
+		() => proposalListQuery.data?.items ?? [],
+		[proposalListQuery.data?.items],
+	);
 	const activeProposals = selectActiveProposals(proposals);
 	const activeLimit = proposalSummaryQuery.data?.activeLimit ?? 20;
+	const suppressedDraftMessageIds = useMemo(() => {
+		const ids = new Set<string>();
+		for (const item of proposals) {
+			if (item.status !== "LEGACY" && item.messageId) {
+				ids.add(item.messageId);
+			}
+		}
+		return ids;
+	}, [proposals]);
 
 	const emptyHint =
 		chat.activeId === null && chat.messages.length === 0
@@ -109,12 +121,11 @@ export function CollabWorkspace() {
 				? "请先完成首次建账以解锁账本问答"
 				: canDraft
 					? "组织只读与草稿工具已就绪"
-					: "组织只读问答模式";
+					: "组织只读工具已就绪（无草稿保存权限）";
 
 	const useUrlContext = !contextDismissed && collabContext.pageContextType !== null;
 
 	const handleSend = (content: string) => {
-		setLastSentPrompt(content);
 		void chat.send(
 			content,
 			useUrlContext
@@ -303,6 +314,8 @@ export function CollabWorkspace() {
 						toolActive={chat.toolActive}
 						activeToolName={chat.activeToolName}
 						emptyHint={emptyHint}
+						suppressedDraftMessageIds={suppressedDraftMessageIds}
+						suppressStreamingDraft={chat.streamProposal !== null}
 					/>
 				)}
 

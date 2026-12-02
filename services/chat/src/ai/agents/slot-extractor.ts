@@ -204,8 +204,10 @@ export function extractSlotsFromToolOutput(
 				["target", item.targetAmount, ccy],
 				["allocated", item.allocatedAmount, ccy],
 				["used", item.usedAmount, ccy],
-				["gap", item.gap, ccy],
+				["remaining_alloc", item.remainingAllocation, ccy],
+				["gap", item.gapAmount ?? item.gap, ccy],
 				["latest_prep", item.latestPrepDate, "ISO_DATE"],
+				["next_installment", item.nextInstallmentAt, "ISO_DATE"],
 			];
 			for (const [field, rawVal, unit] of pairs) {
 				const val = asString(rawVal);
@@ -241,7 +243,9 @@ export function extractSlotsFromToolOutput(
 			if (!planId) continue;
 			const rev = ccy ? (revisions[ccy] ?? null) : null;
 			const pairs: Array<[string, unknown, string]> = [
+				["target", plan.targetAmount, ccy || "FX"],
 				["used_qty", plan.usedQuantity, ccy || "FX"],
+				["remaining_to_use", plan.remainingToUseAmount, ccy || "FX"],
 				["used_total", plan.usedTotalCost, baseCurrency],
 				["used_unit", plan.usedUnitCost, baseCurrency],
 			];

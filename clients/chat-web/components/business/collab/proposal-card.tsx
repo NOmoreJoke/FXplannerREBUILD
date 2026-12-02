@@ -10,6 +10,7 @@ import {
 	FileCheck2,
 	RefreshCw,
 } from "lucide-react";
+import { getCurrency, roundToCurrency } from "@fxplanner-new/money";
 import { PermissionHint } from "@/components/base";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -57,6 +58,33 @@ export interface ProposalCardProps {
 function formatDateInput(iso: string | null | undefined): string {
 	if (!iso) return "";
 	return iso.slice(0, 10);
+}
+
+/** 按币种精度格式化金额展示（JPY/KRW 取 0 位，其余取 2 位；仅用于只读展示，不动提交载荷） */
+function formatProposalAmount(
+	raw: string | null | undefined,
+	currencyCode: string | null | undefined,
+): string {
+	if (!raw) return "--";
+	const trimmed = raw.trim();
+	if (!/^-?\d+(\.\d+)?$/.test(trimmed)) return raw;
+	const decimalPlaces = getCurrency(currencyCode ?? "")?.decimalPlaces ?? 2;
+	try {
+		return roundToCurrency(trimmed, decimalPlaces).toFixed(decimalPlaces);
+	} catch {
+		return raw;
+	}
+}
+
+const AMOUNT_DIFF_FIELD_RE = /(amount|balance|limit|gap|maxallocatable)/i;
+
+function formatDiffValue(
+	field: string,
+	raw: string,
+	currencyCode: string | null | undefined,
+): string {
+	if (!AMOUNT_DIFF_FIELD_RE.test(field)) return raw;
+	return formatProposalAmount(raw, currencyCode);
 }
 
 function parsePositiveAmount(raw: string): number | null {
@@ -306,6 +334,7 @@ export function ProposalCard({
 		isPreviewing,
 		previewError,
 		resetPreview,
+		triggerRefresh,
 	} = useDebouncedProposalPreview({
 		proposalId: proposal.id,
 		enabled: isActive && hasWritePermission,
@@ -407,6 +436,10 @@ export function ProposalCard({
 		} catch (error: unknown) {
 			const stale = extractProposalStaleData(error);
 			if (stale) {
+				resetPreview();
+				if (hasEdits) {
+					triggerRefresh();
+				}
 				onStaleDetected?.(proposal.id, stale);
 				setAcknowledgedStale(false);
 				setActionError(
@@ -433,6 +466,8 @@ export function ProposalCard({
 			setAcknowledgedStale(false);
 			if (result.proposal.id !== proposal.id) {
 				onSelectProposal?.(result.proposal.id);
+			} else if (hasEdits) {
+				triggerRefresh();
 			}
 		} catch (error: unknown) {
 			const limitData = extractProposalLimitData(error);
@@ -473,9 +508,9 @@ export function ProposalCard({
 					: "换汇计划";
 		const committedAmount =
 			activeSnapshot?.kind === "PLAN_CREATE"
-				? `${activeSnapshot.targetAmount} ${activeSnapshot.targetCurrency}`
+				? `${formatProposalAmount(activeSnapshot.targetAmount, activeSnapshot.targetCurrency)} ${activeSnapshot.targetCurrency}`
 				: activeSnapshot?.kind === "PLAN_ADJUST" && activeSnapshot.after
-					? `${activeSnapshot.after.targetAmount} ${activeSnapshot.targetCurrency}`
+					? `${formatProposalAmount(activeSnapshot.after.targetAmount, activeSnapshot.targetCurrency)} ${activeSnapshot.targetCurrency}`
 					: "";
 
 		return (
@@ -640,9 +675,9 @@ export function ProposalCard({
 		hasEdits && !hasFreshEditPreview
 			? ""
 			: activeSnapshot?.kind === "PLAN_CREATE"
-				? `${activeSnapshot.targetAmount} ${activeSnapshot.targetCurrency}`
+				? `${formatProposalAmount(activeSnapshot.targetAmount, activeSnapshot.targetCurrency)} ${activeSnapshot.targetCurrency}`
 				: activeSnapshot?.kind === "PLAN_ADJUST" && activeSnapshot.after
-					? `${activeSnapshot.after.targetAmount} ${activeSnapshot.targetCurrency}`
+					? `${formatProposalAmount(activeSnapshot.after.targetAmount, activeSnapshot.targetCurrency)} ${activeSnapshot.targetCurrency}`
 					: "";
 
 	const createInstallments =
@@ -714,21 +749,34 @@ export function ProposalCard({
 							</span>
 						</div>
 						<ul className="mt-2 space-y-1.5 tabular-nums">
-							{effectiveDiffs.map((item) => (
-								<li
-									key={item.field}
-									className="flex flex-wrap items-center justify-between gap-2 border-t border-caution pt-1.5 first:border-t-0 first:pt-0"
-								>
-									<span className="font-medium">{item.label}</span>
-									<span>
-										<span className="line-through opacity-70">
-											{item.before}
+							{effectiveDiffs.map((item) => {
+								const currency = activeSnapshot?.targetCurrency;
+								const beforeText = formatDiffValue(
+									item.field,
+									item.before,
+									currency,
+								);
+								const afterText = formatDiffValue(
+									item.field,
+									item.after,
+									currency,
+								);
+								return (
+									<li
+										key={item.field}
+										className="flex flex-wrap items-center justify-between gap-2 border-t border-caution pt-1.5 first:border-t-0 first:pt-0"
+									>
+										<span className="font-medium">{item.label}</span>
+										<span>
+											<span className="line-through opacity-70">
+												{beforeText}
+											</span>
+											<span className="mx-1.5">→</span>
+											<span className="font-semibold">{afterText}</span>
 										</span>
-										<span className="mx-1.5">→</span>
-										<span className="font-semibold">{item.after}</span>
-									</span>
-								</li>
-							))}
+									</li>
+								);
+							})}
 						</ul>
 					</div>
 				) : null}
@@ -739,20 +787,30 @@ export function ProposalCard({
 						<div>
 							<dt className="text-ink-500">目标金额</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.targetAmount} {activeSnapshot.targetCurrency}
+								{formatProposalAmount(
+									activeSnapshot.targetAmount,
+									activeSnapshot.targetCurrency,
+								)}{" "}
+								{activeSnapshot.targetCurrency}
 							</dd>
 						</div>
 						<div>
 							<dt className="text-ink-500">计入已有外币</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.allocatedAmount}{" "}
+								{formatProposalAmount(
+									activeSnapshot.allocatedAmount,
+									activeSnapshot.targetCurrency,
+								)}{" "}
 								{activeSnapshot.targetCurrency}
 							</dd>
 						</div>
 						<div>
 							<dt className="text-ink-500">可分配上限</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.maxAllocatable ?? "--"}{" "}
+								{formatProposalAmount(
+									activeSnapshot.maxAllocatable,
+									activeSnapshot.targetCurrency,
+								)}{" "}
 								{activeSnapshot.targetCurrency}
 							</dd>
 						</div>
@@ -770,27 +828,49 @@ export function ProposalCard({
 						<div>
 							<dt className="text-ink-500">调整前 / 后目标</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.before?.targetAmount ?? "--"} →{" "}
-								{activeSnapshot.after?.targetAmount ?? "--"}
+								{formatProposalAmount(
+									activeSnapshot.before?.targetAmount,
+									activeSnapshot.targetCurrency,
+								)}{" "}
+								→{" "}
+								{formatProposalAmount(
+									activeSnapshot.after?.targetAmount,
+									activeSnapshot.targetCurrency,
+								)}
 							</dd>
 						</div>
 						<div>
 							<dt className="text-ink-500">调整前 / 后分配</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.before?.allocAmount ?? "--"} →{" "}
-								{activeSnapshot.after?.allocAmount ?? "--"}
+								{formatProposalAmount(
+									activeSnapshot.before?.allocAmount,
+									activeSnapshot.targetCurrency,
+								)}{" "}
+								→{" "}
+								{formatProposalAmount(
+									activeSnapshot.after?.allocAmount,
+									activeSnapshot.targetCurrency,
+								)}
 							</dd>
 						</div>
 						<div>
 							<dt className="text-ink-500">最新资金缺口</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.newGap} {activeSnapshot.targetCurrency}
+								{formatProposalAmount(
+									activeSnapshot.newGap,
+									activeSnapshot.targetCurrency,
+								)}{" "}
+								{activeSnapshot.targetCurrency}
 							</dd>
 						</div>
 						<div>
 							<dt className="text-ink-500">释放回未分配</dt>
 							<dd className="mt-0.5 font-semibold text-ink-900">
-								{activeSnapshot.releasedAmount} {activeSnapshot.targetCurrency}
+								{formatProposalAmount(
+									activeSnapshot.releasedAmount,
+									activeSnapshot.targetCurrency,
+								)}{" "}
+								{activeSnapshot.targetCurrency}
 							</dd>
 						</div>
 					</dl>
@@ -819,7 +899,11 @@ export function ProposalCard({
 										第 {item.seq} 批 · {formatDateInput(item.scheduledAt)}
 									</span>
 									<span className="font-semibold text-ink-900">
-										{item.amount} {activeSnapshot?.targetCurrency ?? ""}
+										{formatProposalAmount(
+											item.amount,
+											activeSnapshot?.targetCurrency,
+										)}{" "}
+										{activeSnapshot?.targetCurrency ?? ""}
 									</span>
 								</li>
 							))}

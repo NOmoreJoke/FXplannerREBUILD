@@ -10,13 +10,27 @@ const {
 	dismissMutateAsyncMock,
 	batchDismissMutateAsyncMock,
 	recomputeMutateAsyncMock,
+	previewEditMock,
 } = vi.hoisted(() => ({
 	useOrganizationCapabilitiesMock: vi.fn(),
 	confirmMutateAsyncMock: vi.fn(),
 	dismissMutateAsyncMock: vi.fn(),
 	batchDismissMutateAsyncMock: vi.fn(),
 	recomputeMutateAsyncMock: vi.fn(),
+	previewEditMock: vi.fn(),
 }));
+
+vi.mock("@/lib/api/proposals", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("@/lib/api/proposals")>();
+	return {
+		...actual,
+		proposalsApi: {
+			...actual.proposalsApi,
+			previewEdit: previewEditMock,
+		},
+	};
+});
 
 vi.mock("@/lib/hooks/use-organization-capabilities", () => ({
 	useOrganizationCapabilities: useOrganizationCapabilitiesMock,
@@ -280,6 +294,124 @@ describe("ProposalStage（B1 队列条件显示与全 11 态验证）", () => {
 		expect(confirmBtn.disabled).toBe(false);
 	});
 
+	it("PLAN_ADJUST 存在未保存微调时触发 409 STALE 会自动重跑预览，勾选核对后恢复可提交", async () => {
+		const adjustProposal = buildProposal({
+			id: "p-adj-1",
+			kind: "PLAN_ADJUST",
+			status: "PENDING",
+			inputPayload: {
+				planId: "plan-1",
+				newTargetAmount: "1500.0000",
+			} as unknown as Record<string, never>,
+			previewSnapshot: {
+				kind: "PLAN_ADJUST",
+				planId: "plan-1",
+				planName: "学费计划",
+				targetCurrency: "USD",
+				expectUseDate: "2027-02-01T00:00:00.000Z",
+				planStatus: "ACTIVE",
+				adjustPreview: {
+					reopen: false,
+					before: {
+						targetAmount: "1500.0000",
+						allocAmount: "500.0000",
+						usedAmount: "0.0000",
+						pacePreference: "balanced",
+						prepLeadDays: 3,
+					},
+					after: {
+						targetAmount: "1500.0000",
+						allocAmount: "500.0000",
+						usedAmount: "0.0000",
+						pacePreference: "balanced",
+						prepLeadDays: 3,
+					},
+					impact: {
+						releasedAmount: "0.0000",
+						newGap: "1000.0000",
+						newSchedule: [],
+					},
+					caps: {
+						limit: "2000.0000",
+						unallocatedBalance: "1000.0000",
+					},
+					newLatestPrepDate: "2027-01-29T00:00:00.000Z",
+				},
+			} as unknown as Record<string, never>,
+		});
+
+		previewEditMock.mockResolvedValue({
+			proposalId: "p-adj-1",
+			kind: "PLAN_ADJUST",
+			inputPayload: { planId: "plan-1", newTargetAmount: "1800" },
+			previewSnapshot: adjustProposal.previewSnapshot,
+			baseRevisions: { USD: "2" },
+			fieldDiff: {},
+			previewDiff: [],
+		});
+		confirmMutateAsyncMock.mockRejectedValueOnce(
+			new ApiError("账本刚刚更新", 409, "PROPOSAL_STALE", {
+				code: "PROPOSAL_STALE",
+				message: "账本刚刚更新",
+				data: {
+					reason: "LEDGER_DRIFT",
+					diff: [
+						{
+							field: "impact.newGap",
+							label: "调整后资金缺口",
+							before: "1300.0000",
+							after: "1200.0000",
+						},
+					],
+					refreshedPreview: adjustProposal.previewSnapshot,
+					baseRevisions: { USD: "2" },
+				},
+			}),
+		);
+
+		render(
+			<ProposalStage
+				proposals={[adjustProposal]}
+				selectedProposalId="p-adj-1"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={null}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+
+		// 修改目标金额触发第一轮防抖预览
+		fireEvent.change(screen.getByTestId("proposal-input-target-amount"), {
+			target: { value: "1800" },
+		});
+		await vi.waitFor(
+			() => {
+				expect(previewEditMock).toHaveBeenCalledTimes(1);
+			},
+			{ timeout: 1500 },
+		);
+
+		// 点确认收到 409 STALE → resetPreview + triggerRefresh 自动发出第 2 次 preview
+		fireEvent.click(screen.getByTestId("proposal-confirm-button"));
+		await vi.waitFor(
+			() => {
+				expect(previewEditMock).toHaveBeenCalledTimes(2);
+			},
+			{ timeout: 1500 },
+		);
+
+		const confirmBtn = screen.getByTestId(
+			"proposal-confirm-button",
+		) as HTMLButtonElement;
+		expect(confirmBtn.disabled).toBe(true);
+		fireEvent.click(screen.getByTestId("proposal-stale-ack-checkbox"));
+		expect(confirmBtn.disabled).toBe(false);
+	});
+
 	it("输入非法缓冲天数时阻塞提交（不静默降级为 3）", () => {
 		render(
 			<ProposalStage
@@ -418,5 +550,110 @@ describe("ProposalStage（B1 队列条件显示与全 11 态验证）", () => {
 		expect(
 			screen.getByTestId("proposal-signal-redirect").getAttribute("href"),
 		).toBe("/plans");
+	});
+
+	it("上限退出阈值优先读取 streamStageSignal.meta.limit，且金额按币种精度格式化（JPY 整数 / USD 两位小数）", () => {
+		const { rerender } = render(
+			<ProposalStage
+				proposals={[
+					buildProposal({
+						id: "p-jpy",
+						inputPayload: {
+							name: "东京旅费",
+							targetCurrency: "JPY",
+							targetAmount: "150000",
+							allocatedAmount: "10000",
+							expectUseDate: "2027-08-01T00:00:00.000Z",
+							prepLeadDays: 3,
+							pacePreference: "balanced",
+						} as unknown as Record<string, never>,
+						previewSnapshot: {
+							kind: "PLAN_CREATE",
+							name: "东京旅费",
+							targetCurrency: "JPY",
+							targetAmount: "150000.0000",
+							allocatedAmount: "10000.0000",
+							expectUseDate: "2027-08-01T00:00:00.000Z",
+							latestPrepDate: "2027-07-28T00:00:00.000Z",
+							installments: [
+								{
+									seq: 1,
+									scheduledAt: "2027-05-01T00:00:00.000Z",
+									amount: "140000.0000",
+								},
+							],
+							caps: {
+								allocatableBalance: "20000.0000",
+								maxAllocatable: "20000.0000",
+							},
+						} as unknown as Record<string, never>,
+					}),
+				]}
+				selectedProposalId="p-jpy"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={null}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+
+		const jpyCard = screen.getByTestId("proposal-card-active").textContent ?? "";
+		expect(jpyCard).toContain("150000 JPY");
+		expect(jpyCard).not.toContain("150000.0000");
+
+		// 活跃数为 2，meta.limit 为 2 时应进入 limit 态；随后活跃数降至 1（< meta.limit=2）应自动退出
+		rerender(
+			<ProposalStage
+				proposals={[
+					buildProposal({ id: "p1" }),
+					buildProposal({ id: "p2" }),
+				]}
+				selectedProposalId="p1"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={{
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "已达上限",
+					meta: { limit: 2 },
+				}}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+		expect(screen.getByTestId("proposal-stage-limit").textContent).toContain(
+			"已达 2 条上限",
+		);
+
+		rerender(
+			<ProposalStage
+				proposals={[buildProposal({ id: "p1" })]}
+				selectedProposalId="p1"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={{
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "已达上限",
+					meta: { limit: 2 },
+				}}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+		expect(screen.queryByTestId("proposal-stage-limit")).toBeNull();
+		const usdCard = screen.getByTestId("proposal-card-active").textContent ?? "";
+		expect(usdCard).toContain("10000.00 USD");
+		expect(usdCard).not.toContain("10000.0000");
 	});
 });

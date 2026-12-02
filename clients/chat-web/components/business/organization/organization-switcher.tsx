@@ -20,17 +20,26 @@ import { formatOrganizationRole } from "./role-select";
 import { cn } from "@/lib/utils";
 
 /**
- * 组织切换器（需求 ORG-02；技术方案 §10.1；W21）：
+ * 组织切换器（需求 ORG-02；技术方案 §10.1；W21 + W44.5 移动顶栏紧凑态）：
+ * - sidebar（默认）：桌面侧栏完整展示；
+ * - mobile-compact：移动端（< md）顶栏紧凑胶囊（独立 testid，防与桌面侧栏定位冲突）。
  * - 单组织：简化态（仅名称，无下拉）；
  * - 多组织：下拉切换（switchOrganization：中止在途 + 清缓存 + 切选择）；
  * - 加载中：过渡锁（禁交互，防新旧组织数据混显，ORG-02.4）。
  * 组件不裸写 useEffect/setTimeout（状态流 + react-query 驱动）。
  */
-export function OrganizationSwitcher() {
+export function OrganizationSwitcher({
+	variant = "sidebar",
+}: {
+	variant?: "sidebar" | "mobile-compact";
+}) {
 	const { data: organizations, isLoading } = useOrganizations();
 	const switchOrganization = useSwitchOrganization();
 	const activeOrganizationId = useActiveOrgId();
 	const [open, setOpen] = useState(false);
+
+	const isCompact = variant === "mobile-compact";
+	const testIdPrefix = isCompact ? "mobile-organization-switcher" : "organization-switcher";
 
 	const active = organizations?.find((o) => o.id === activeOrganizationId);
 	const displayName = active?.name ?? (isLoading ? "组织加载中…" : "未选择组织");
@@ -38,11 +47,14 @@ export function OrganizationSwitcher() {
 	if (isLoading) {
 		return (
 			<div
-				data-testid="organization-switcher-loading"
-				className="mx-3 mt-4 flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground"
+				data-testid={`${testIdPrefix}-loading`}
+				className={cn(
+					"flex items-center gap-1.5 rounded-lg border border-border text-muted-foreground",
+					isCompact ? "max-w-[140px] px-2 py-1 text-xs" : "mx-3 mt-4 gap-2 px-3 py-2 text-sm",
+				)}
 			>
-				<Building2 className="size-4" aria-hidden />
-				组织加载中…
+				<Building2 className={isCompact ? "size-3.5 shrink-0" : "size-4"} aria-hidden />
+				<span className="truncate">{isCompact ? "加载中…" : "组织加载中…"}</span>
 			</div>
 		);
 	}
@@ -53,11 +65,22 @@ export function OrganizationSwitcher() {
 		const single = organizations[0];
 		return (
 			<div
-				data-testid="organization-switcher-single"
-				className="mx-3 mt-4 flex items-center gap-2 rounded-lg border border-border px-3 py-2"
+				data-testid={`${testIdPrefix}-single`}
+				className={cn(
+					"flex items-center rounded-lg border border-border",
+					isCompact ? "max-w-[148px] gap-1.5 px-2 py-1" : "mx-3 mt-4 gap-2 px-3 py-2",
+				)}
 			>
-				<Building2 className="size-4 shrink-0 text-ink-600" aria-hidden />
-				<span className="truncate text-sm font-medium text-foreground">
+				<Building2
+					className={cn("shrink-0 text-ink-600", isCompact ? "size-3.5" : "size-4")}
+					aria-hidden
+				/>
+				<span
+					className={cn(
+						"truncate font-medium text-foreground",
+						isCompact ? "text-xs" : "text-sm",
+					)}
+				>
 					{single?.name ?? displayName}
 				</span>
 			</div>
@@ -65,24 +88,44 @@ export function OrganizationSwitcher() {
 	}
 
 	return (
-		<div className="relative mx-3 mt-4" data-testid="organization-switcher">
+		<div
+			className={cn("relative", isCompact ? "max-w-[156px]" : "mx-3 mt-4")}
+			data-testid={testIdPrefix}
+		>
 			<button
 				type="button"
 				aria-haspopup="listbox"
 				aria-expanded={open}
 				onClick={() => setOpen((v) => !v)}
-				className="flex w-full items-center gap-2 rounded-lg border border-border px-3 py-2 text-left transition-colors hover:bg-muted"
+				className={cn(
+					"flex w-full items-center rounded-lg border border-border text-left transition-colors hover:bg-muted",
+					isCompact ? "gap-1.5 px-2 py-1" : "gap-2 px-3 py-2",
+				)}
 			>
-				<Building2 className="size-4 shrink-0 text-ink-600" aria-hidden />
-				<span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+				<Building2
+					className={cn("shrink-0 text-ink-600", isCompact ? "size-3.5" : "size-4")}
+					aria-hidden
+				/>
+				<span
+					className={cn(
+						"min-w-0 flex-1 truncate font-medium text-foreground",
+						isCompact ? "text-xs" : "text-sm",
+					)}
+				>
 					{displayName}
 				</span>
-				<ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+				<ChevronsUpDown
+					className={cn("shrink-0 text-muted-foreground", isCompact ? "size-3.5" : "size-4")}
+					aria-hidden
+				/>
 			</button>
 			{open && (
 				<ul
 					role="listbox"
-					className="absolute left-0 right-0 top-full z-20 mt-1 max-h-64 overflow-auto rounded-lg border border-border bg-background p-1 shadow-lg"
+					className={cn(
+						"absolute top-full z-20 mt-1 max-h-64 overflow-auto rounded-lg border border-border bg-background p-1 shadow-lg",
+						isCompact ? "right-0 min-w-[200px] max-w-[calc(100vw-2rem)]" : "left-0 right-0",
+					)}
 				>
 					{organizations?.map((org) => (
 						<li key={org.id} role="option" aria-selected={org.id === activeOrganizationId}>

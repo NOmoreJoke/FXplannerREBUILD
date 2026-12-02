@@ -108,11 +108,23 @@ export function ProposalStage({
 		? activeProposals.filter((p) => p.id !== displayedProposal.id).length
 		: activeProposals.length;
 
-	// 一旦清理后活跃数低于上限，自动退出 20-cap 粘滞状态
-	const isUnderLimitAfterCleanup = activeProposals.length < activeLimit;
+	// 一旦清理后活跃数低于上限，自动退出 20-cap 粘滞状态；上限优先取后端信号 meta.limit
+	const rawSignalLimit = streamStageSignal?.meta?.limit;
+	const signalLimit =
+		typeof rawSignalLimit === "number" &&
+		Number.isFinite(rawSignalLimit) &&
+		rawSignalLimit > 0
+			? rawSignalLimit
+			: activeLimit;
+	const effectiveLimit = limitModeManual?.limit ?? signalLimit;
+	const isUnderLimitAfterCleanup = activeProposals.length < effectiveLimit;
 	const isLimitSignal =
 		limitModeManual !== null ||
 		(streamStageSignal?.state === "limit" && !isUnderLimitAfterCleanup);
+	const effectiveStageSignal =
+		streamStageSignal?.state === "limit" && isUnderLimitAfterCleanup
+			? null
+			: streamStageSignal;
 	const showThinking =
 		anyStreaming && streamSteps.length > 0 && streamProposal === null;
 
@@ -218,7 +230,7 @@ export function ProposalStage({
 							/>
 							<div>
 								<h3 className="text-sm font-semibold">
-									活跃预演单已达 {limitModeManual?.limit ?? activeLimit} 条上限
+									活跃预演单已达 {effectiveLimit} 条上限
 								</h3>
 								<p className="mt-1 text-xs leading-relaxed">
 									{streamStageSignal?.message ||
@@ -294,7 +306,7 @@ export function ProposalStage({
 							</div>
 						) : null}
 					</div>
-				) : streamStageSignal ? (
+				) : effectiveStageSignal ? (
 					<div
 						data-testid="proposal-stage-signal"
 						className="rounded-2xl border border-neutral-note bg-surface-fact p-5"
@@ -306,22 +318,22 @@ export function ProposalStage({
 							/>
 							<div className="space-y-2">
 								<h3 className="text-sm font-semibold text-ink-900">
-									{streamStageSignal.state === "onboarding_required"
+									{effectiveStageSignal.state === "onboarding_required"
 										? "需要先完成首次建账"
-										: streamStageSignal.state === "org_tools_disabled"
+										: effectiveStageSignal.state === "org_tools_disabled"
 											? "账本工具暂未开启"
 											: isTeamWorkspace
 												? "当前团队角色权限边界"
 												: "当前操作未生成预演单"}
 								</h3>
 								<p className="text-xs leading-relaxed text-ink-600">
-									{streamStageSignal.message}
+									{effectiveStageSignal.message}
 								</p>
 								<p className="text-[11px] text-ink-500">
 									你的正式账本没有任何变化。
 								</p>
 								<div className="flex flex-wrap items-center gap-2 pt-1">
-									{streamStageSignal.state === "onboarding_required" ? (
+									{effectiveStageSignal.state === "onboarding_required" ? (
 										<Link
 											href="/onboarding"
 											className="inline-block rounded-lg bg-ink-900 px-3 py-1.5 text-xs font-medium text-white"

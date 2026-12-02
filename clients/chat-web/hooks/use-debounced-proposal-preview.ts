@@ -25,6 +25,8 @@ export interface UseDebouncedProposalPreviewResult {
 	isPreviewing: boolean;
 	previewError: string | null;
 	resetPreview: () => void;
+	/** 在输入框值不变但底层预演单已重算后，主动触发一次编辑态预览刷新 */
+	triggerRefresh: () => void;
 }
 
 /**
@@ -45,6 +47,7 @@ export function useDebouncedProposalPreview({
 	const [previewDraftKey, setPreviewDraftKey] = useState<string | null>(null);
 	const [isPreviewing, setIsPreviewing] = useState(false);
 	const [previewError, setPreviewError] = useState<string | null>(null);
+	const [refreshTick, setRefreshTick] = useState(0);
 	const requestSeqRef = useRef(0);
 	const latestDraftRef = useRef<Record<string, unknown> | null>(draftPayload);
 	latestDraftRef.current = draftPayload;
@@ -64,6 +67,10 @@ export function useDebouncedProposalPreview({
 		setPreviewDraftKey(null);
 		setPreviewError(null);
 		setIsPreviewing(false);
+	}, []);
+
+	const triggerRefresh = useCallback(() => {
+		setRefreshTick((tick) => tick + 1);
 	}, []);
 
 	useEffect(() => {
@@ -123,7 +130,7 @@ export function useDebouncedProposalPreview({
 			clearTimeout(timer);
 			controller.abort();
 		};
-	}, [proposalId, enabled, draftKey, baselineKey, debounceMs]);
+	}, [proposalId, enabled, draftKey, baselineKey, debounceMs, refreshTick]);
 
 	return {
 		previewResult,
@@ -132,5 +139,6 @@ export function useDebouncedProposalPreview({
 		isPreviewing,
 		previewError,
 		resetPreview,
+		triggerRefresh,
 	};
 }

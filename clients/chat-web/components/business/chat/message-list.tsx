@@ -27,6 +27,10 @@ interface MessageListProps {
 	activeToolName?: string | null;
 	/** 空态提示文案；null = 有消息不展示空态 */
 	emptyHint: string | null;
+	/** 已关联 Stage 1 预演单的助手消息 ID（右栏检视台为唯一状态真源，左栏不再重复渲染旧 PlanDraftCard） */
+	suppressedDraftMessageIds?: ReadonlySet<string>;
+	/** 流式本轮已下发 Stage 1 预演单时隐藏兼容旧草稿卡 */
+	suppressStreamingDraft?: boolean;
 }
 
 /**
@@ -40,10 +44,13 @@ export function MessageList({
 	toolActive,
 	activeToolName = null,
 	emptyHint,
+	suppressedDraftMessageIds,
+	suppressStreamingDraft = false,
 }: MessageListProps) {
+	const visibleStreamingDraft = suppressStreamingDraft ? null : streamingDraft;
 	const streamLength = streamingText?.length ?? 0;
 	const bottomRef = useAutoScrollToBottom<HTMLDivElement>(
-		`${messages.length}:${streamLength}:${toolActive}:${streamingDraft !== null}`,
+		`${messages.length}:${streamLength}:${toolActive}:${visibleStreamingDraft !== null}`,
 	);
 
 	if (emptyHint !== null) {
@@ -74,7 +81,11 @@ export function MessageList({
 					role={message.role}
 					content={message.content}
 					model={message.model}
-					planDraft={message.planDraft ?? null}
+					planDraft={
+						suppressedDraftMessageIds?.has(message.id)
+							? null
+							: (message.planDraft ?? null)
+					}
 				/>
 			))}
 			{toolActive && (
@@ -84,11 +95,11 @@ export function MessageList({
 					</div>
 				</div>
 			)}
-			{(streamingText !== undefined || streamingDraft !== null) && (
+			{(streamingText !== undefined || visibleStreamingDraft !== null) && (
 				<MessageBubble
 					role="assistant"
 					content={streamingText ?? ""}
-					planDraft={streamingDraft}
+					planDraft={visibleStreamingDraft}
 					streaming={streamingText !== undefined}
 				/>
 			)}

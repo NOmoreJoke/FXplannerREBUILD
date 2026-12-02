@@ -1,4 +1,5 @@
 import type { ProposalViewDto } from "../../proposal/dto/proposal.dto";
+import { scanTextForComplianceViolations } from "../compliance/compliance-lexicon";
 import { renderSlotPlaceholders } from "./slot-extractor";
 import type {
 	ResolvedSlot,
@@ -46,10 +47,44 @@ function confirmLedgerNote(memberCount: number): string {
 		: "确认后会记入团队账本并保留操作记录，随时可在流水里更正。";
 }
 
+function sanitizeUntrustedPlanName(raw: string): string {
+	const cleaned = raw
+		.replace(/\{\{|\}\}/g, "")
+		.replace(/[\r\n\t]+/g, " ")
+		.trim()
+		.slice(0, 80);
+	if (!cleaned) return "未命名计划";
+	if (scanTextForComplianceViolations(cleaned).length > 0) {
+		return "未命名计划";
+	}
+	return cleaned;
+}
+
+function finalizeFactualOutput(
+	output: FactualFallbackOutput,
+	subject: string,
+): FactualFallbackOutput {
+	if (scanTextForComplianceViolations(output.text).length === 0) {
+		return output;
+	}
+	return {
+		kind: "blocked_with_safe_ledger",
+		text: `抱歉，当前无法完成这次回答的合规与事实核对，${subject}没有任何变化。你可以稍后重试，或直接查看对应页面账本记录。`,
+		renderedSlots: {},
+	};
+}
+
 export function buildFactualFallbackReply(
 	params: BuildFactualFallbackParams,
 ): FactualFallbackOutput {
 	const subject = ledgerSubject(params.memberCount);
+	return finalizeFactualOutput(buildFactualFallbackReplyInner(params, subject), subject);
+}
+
+function buildFactualFallbackReplyInner(
+	params: BuildFactualFallbackParams,
+	subject: string,
+): FactualFallbackOutput {
 
 	// 1. 阻断与短路兜底（blocked_with_safe_ledger）
 	if (params.shortCircuitMessage) {
@@ -163,11 +198,30 @@ export function buildFactualFallbackReply(
 	}
 
 	if (planSlots.length > 0) {
+		const planNames: string[] = [];
+		for (const finding of params.findings) {
+			if (finding.toolName !== "list_plan_exposure" || !Array.isArray(finding.rawJson.plans)) {
+				continue;
+			}
+			for (const item of finding.rawJson.plans) {
+				if (
+					typeof item === "object" &&
+					item !== null &&
+					"untrustedPlanName" in item &&
+					typeof item.untrustedPlanName === "string" &&
+					item.untrustedPlanName.trim().length > 0
+				) {
+					planNames.push(sanitizeUntrustedPlanName(item.untrustedPlanName));
+				}
+			}
+		}
+		const nameSuffix =
+			planNames.length > 0 ? `（涉及计划：${planNames.slice(0, 5).join("、")}）` : "";
 		const refs = planSlots
 			.slice(0, 6)
 			.map((s) => `${s.key.split(".").slice(2).join(" ")}：{{${s.key}}}`);
 		const { renderedText, renderedSlots } = renderSlotPlaceholders(
-			`已核对${subject}当前计划排期与缺口：${refs.join("；")}。如需生成调整预演单，可以直接告诉我调整方向。`,
+			`已核对${subject}当前计划排期与缺口${nameSuffix}：${refs.join("；")}。如需生成调整预演单，可以直接告诉我调整方向。`,
 			params.slotRegistry,
 		);
 		return {

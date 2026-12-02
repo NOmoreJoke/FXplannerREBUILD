@@ -19,6 +19,7 @@ import { getToken } from "@/lib/auth/token";
 import { redirectToLogin } from "@/lib/auth/redirect-to-login";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { useLogoutAndRedirect } from "@/lib/query/hooks/use-auth";
+import { useTrackLedgerPath } from "@/hooks/use-track-ledger-path";
 import {
 	isOrglessRouteAllowed,
 	useOrganizationRouting,
@@ -95,6 +96,7 @@ export default function ProtectedLayout({
 	//   的跳转目的地就是它——0 组织 / 多组织未选 / 账号注销锁定的用户都必须进得来；
 	//   个人进度不随切换组织丢失，页内的组织进度分区自行按组织 key 重挂载。
 	const routing = useOrganizationRouting({ enabled: Boolean(user) });
+	useTrackLedgerPath(pathname);
 
 	if (!user) {
 		return <PageLoading />;
@@ -126,7 +128,7 @@ export default function ProtectedLayout({
 				isFullHeightWorkspace ? "h-dvh overflow-hidden" : "min-h-screen",
 			)}
 		>
-			{/* 移动端（< 768px）顶栏精简导航条：保留主导航路由与退出登录并避免 240px 侧栏挤压 390px 视口；单实例 OrganizationSwitcher 保留在桌面侧栏以防 testid 冲突，移动端组织切换纳入 Stage 2 */}
+			{/* 移动端（< 768px）顶栏精简导航条：保留组织切换、主导航路由与退出登录并避免 240px 侧栏挤压 390px 视口；compact 变体使用独立 testid 防止冲突 */}
 			<div className="flex shrink-0 flex-col border-b border-border bg-background px-4 py-2 md:hidden">
 				<div className="flex items-center justify-between gap-2">
 					<Link
@@ -141,14 +143,17 @@ export default function ProtectedLayout({
 							FXPlanner
 						</span>
 					</Link>
-					<button
-						type="button"
-						onClick={logout}
-						aria-label="退出登录"
-						className="rounded-md p-1.5 text-ink-500 hover:bg-muted hover:text-foreground"
-					>
-						<LogOut className="size-4" />
-					</button>
+					<div className="flex items-center gap-1.5">
+						<OrganizationSwitcher variant="mobile-compact" />
+						<button
+							type="button"
+							onClick={logout}
+							aria-label="退出登录"
+							className="rounded-md p-1.5 text-ink-500 hover:bg-muted hover:text-foreground"
+						>
+							<LogOut className="size-4" />
+						</button>
+					</div>
 				</div>
 				<nav
 					aria-label="移动端主导航"
