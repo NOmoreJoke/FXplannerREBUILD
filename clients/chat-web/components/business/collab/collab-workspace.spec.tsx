@@ -9,6 +9,7 @@ const {
 	useProposalListMock,
 	useProposalSummaryMock,
 	useSearchParamsMock,
+	useChatMock,
 	sendMock,
 } = vi.hoisted(() => ({
 	useConversationsMock: vi.fn(),
@@ -16,6 +17,7 @@ const {
 	useProposalListMock: vi.fn(),
 	useProposalSummaryMock: vi.fn(),
 	useSearchParamsMock: vi.fn(),
+	useChatMock: vi.fn(),
 	sendMock: vi.fn(),
 }));
 
@@ -29,24 +31,7 @@ vi.mock("@/lib/hooks/use-conversations", () => ({
 }));
 
 vi.mock("@/lib/hooks/use-chat", () => ({
-	useChat: () => ({
-		activeId: null,
-		messages: [],
-		isLoadingMessages: false,
-		streamText: undefined,
-		streamDraft: null,
-		streamSteps: [],
-		streamProposal: null,
-		streamStageSignal: null,
-		streamVerification: null,
-		toolActive: false,
-		activeToolName: null,
-		anyStreaming: false,
-		error: null,
-		selectConversation: vi.fn(),
-		send: sendMock,
-		stop: vi.fn(),
-	}),
+	useChat: useChatMock,
 }));
 
 vi.mock("@/lib/hooks/use-models", () => ({
@@ -114,6 +99,25 @@ vi.mock("@/lib/stores/chat-store", () => ({
 describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		Element.prototype.scrollIntoView = vi.fn();
+		useChatMock.mockReturnValue({
+			activeId: null,
+			messages: [],
+			isLoadingMessages: false,
+			streamText: undefined,
+			streamDraft: null,
+			streamSteps: [],
+			streamProposal: null,
+			streamStageSignal: null,
+			streamVerification: null,
+			toolActive: false,
+			activeToolName: null,
+			anyStreaming: false,
+			error: null,
+			selectConversation: vi.fn(),
+			send: sendMock,
+			stop: vi.fn(),
+		});
 		useSearchParamsMock.mockReturnValue(
 			new URLSearchParams(
 				"ctx=plan:plan_99&intent=plan_adjust&return=/plans/plan_99",
@@ -176,9 +180,118 @@ describe("CollabWorkspace（双栏协作台兼容与上下文透传）", () => {
 		render(<CollabWorkspace />);
 
 		expect(screen.getByTestId("chat-service-unavailable")).toBeTruthy();
+		expect(screen.getByText("当前环境尚未配置 AI 模型服务")).toBeTruthy();
+		expect(screen.getByTestId("chat-org-tools-status").textContent).toBe(
+			"AI 服务待配置",
+		);
 		expect(screen.queryByTestId("chat-error")).toBeNull();
 		expect(
 			(screen.getByTestId("chat-input") as HTMLTextAreaElement).disabled,
 		).toBe(true);
+	});
+
+	it("lastSentPrompt 按会话隔离，且已绑定 Stage 1 预演单的消息不再重复渲染旧 PlanDraftCard", () => {
+		const baseChat = {
+			isLoadingMessages: false,
+			streamText: undefined,
+			streamDraft: null,
+			streamSteps: [],
+			streamProposal: null,
+			streamStageSignal: null,
+			streamVerification: null,
+			toolActive: false,
+			activeToolName: null,
+			anyStreaming: false,
+			error: null,
+			selectConversation: vi.fn(),
+			send: sendMock,
+			stop: vi.fn(),
+		};
+
+		const msgDraftSample = {
+			targetCurrency: "JPY",
+			targetAmount: "120000",
+			allocatedAmount: "10000",
+			expectUseDate: "2027-01-31T00:00:00.000Z",
+			latestPrepDate: "2027-01-27T00:00:00.000Z",
+			prepLeadDays: 3,
+			pacePreference: "balanced",
+			name: "东京备款",
+			installments: [
+				{ seq: 1, scheduledAt: "2026-12-03T00:00:00.000Z", amount: "110000" },
+			],
+			caps: { allocatableBalance: "10000", maxAllocatable: "10000" },
+		};
+
+		useChatMock.mockReturnValue({
+			...baseChat,
+			activeId: "conv-1",
+			messages: [
+				{
+					id: "m-stage1",
+					role: "assistant",
+					content: "已起草预演单",
+					createdAt: "2026-12-02T00:00:00.000Z",
+					planDraft: msgDraftSample,
+				},
+				{
+					id: "m-r2-only",
+					role: "assistant",
+					content: "纯 R2 草稿消息",
+					createdAt: "2026-12-02T00:01:00.000Z",
+					planDraft: msgDraftSample,
+				},
+			],
+		});
+		useProposalListMock.mockReturnValue({
+			data: {
+				items: [
+					{
+						id: "prop-s1",
+						organizationId: "org-1",
+						conversationId: "conv-1",
+						messageId: "m-stage1",
+						kind: "PLAN_CREATE",
+						status: "CONFIRMED",
+						inputPayload: {},
+						previewSnapshot: {
+							kind: "PLAN_CREATE",
+							name: "东京备款",
+							targetCurrency: "JPY",
+							targetAmount: "150000.0000",
+							allocatedAmount: "10000.0000",
+							expectUseDate: "2027-01-31T00:00:00.000Z",
+							latestPrepDate: "2027-01-27T00:00:00.000Z",
+							installments: [],
+						},
+						baseRevisions: { JPY: "1" },
+						expiresAt: "2026-12-03T00:00:00.000Z",
+						createdAt: "2026-12-02T00:00:00.000Z",
+					},
+				],
+			},
+		});
+
+		const { rerender } = render(<CollabWorkspace />);
+
+		// m-stage1 被 Stage 1 预演单接管，因此全页只有 m-r2-only 渲染 1 张 PlanDraftCard
+		expect(screen.getAllByTestId("plan-draft-card")).toHaveLength(1);
+
+		// 在 conv-1 发送一条消息记录重试文案
+		const input = screen.getByTestId("chat-input") as HTMLTextAreaElement;
+		fireEvent.change(input, { target: { value: "conv-1 问题" } });
+		fireEvent.click(screen.getByTestId("chat-send"));
+
+		// 切到 conv-2 且处于报错态时，不应出现来自 conv-1 的重试按钮
+		useChatMock.mockReturnValue({
+			...baseChat,
+			activeId: "conv-2",
+			messages: [],
+			error: "上游超时",
+		});
+		useProposalListMock.mockReturnValue({ data: { items: [] } });
+		rerender(<CollabWorkspace />);
+
+		expect(screen.queryByTestId("proposal-stage-error-retry")).toBeNull();
 	});
 });

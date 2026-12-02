@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Info, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
@@ -75,7 +75,11 @@ export function CollabWorkspace() {
 
 	const [mobilePane, setMobilePane] = useState<"chat" | "stage">("chat");
 	const [contextDismissed, setContextDismissed] = useState(false);
-	const [lastSentPrompt, setLastSentPrompt] = useState<string | null>(null);
+	const [lastSentPromptByConv, setLastSentPromptByConv] = useState<
+		Record<string, string>
+	>({});
+	const promptBucketKey = chat.activeId ?? "__new__";
+	const lastSentPrompt = lastSentPromptByConv[promptBucketKey] ?? null;
 
 	const isAiUnavailable = isAiServiceUnavailableError(conversations.error);
 	const aiUnavailableCode =
@@ -88,9 +92,21 @@ export function CollabWorkspace() {
 	const canDraft = !capsLoading && can("agent.draft");
 	const isOnboarded = currentOrg?.onboardingCompleted === true;
 
-	const proposals = proposalListQuery.data?.items ?? [];
+	const proposals = useMemo(
+		() => proposalListQuery.data?.items ?? [],
+		[proposalListQuery.data?.items],
+	);
 	const activeProposals = selectActiveProposals(proposals);
 	const activeLimit = proposalSummaryQuery.data?.activeLimit ?? 20;
+	const suppressedDraftMessageIds = useMemo(() => {
+		const ids = new Set<string>();
+		for (const item of proposals) {
+			if (item.status !== "LEGACY" && item.messageId) {
+				ids.add(item.messageId);
+			}
+		}
+		return ids;
+	}, [proposals]);
 
 	const emptyHint =
 		chat.activeId === null && chat.messages.length === 0
@@ -114,7 +130,10 @@ export function CollabWorkspace() {
 	const useUrlContext = !contextDismissed && collabContext.pageContextType !== null;
 
 	const handleSend = (content: string) => {
-		setLastSentPrompt(content);
+		setLastSentPromptByConv((prev) => ({
+			...prev,
+			[promptBucketKey]: content,
+		}));
 		void chat.send(
 			content,
 			useUrlContext
@@ -303,6 +322,8 @@ export function CollabWorkspace() {
 						toolActive={chat.toolActive}
 						activeToolName={chat.activeToolName}
 						emptyHint={emptyHint}
+						suppressedDraftMessageIds={suppressedDraftMessageIds}
+						suppressStreamingDraft={chat.streamProposal !== null}
 					/>
 				)}
 

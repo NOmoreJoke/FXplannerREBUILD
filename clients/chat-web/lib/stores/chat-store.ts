@@ -47,8 +47,9 @@ interface ChatStore {
 	streamVerifications: Record<string, ZhiheVerification | null>;
 	/** 右侧检视台当前选中的预演单 id */
 	selectedProposalId: string | null;
-	/** 记忆最近一次账本路由（仅内存态，切回「账本」模式时直达） */
+	/** 记忆最近一次账本路由及所属组织（仅内存态，切回「账本」模式时直达） */
 	lastLedgerPath: string;
+	lastLedgerPathOrgId: string | null;
 	/** 正在执行工具查询的会话 id 集合 */
 	toolActiveIds: string[];
 	/** 各会话当前正在执行的工具名（未执行为 null） */
@@ -80,7 +81,7 @@ interface ChatStore {
 		verification: ZhiheVerification | null,
 	) => void;
 	setSelectedProposalId: (id: string | null) => void;
-	setLastLedgerPath: (path: string) => void;
+	setLastLedgerPath: (path: string, orgId?: string | null) => void;
 	setToolActive: (id: string, active: boolean, toolName?: string) => void;
 	setError: (id: string, message: string | null) => void;
 	setNewChatError: (message: string | null) => void;
@@ -109,6 +110,7 @@ export const useChatStore = create<ChatStore>()(
 			streamVerifications: {},
 			selectedProposalId: null,
 			lastLedgerPath: "/home",
+			lastLedgerPathOrgId: null,
 			toolActiveIds: [],
 			activeTools: {},
 			errors: {},
@@ -228,7 +230,8 @@ export const useChatStore = create<ChatStore>()(
 
 			setSelectedProposalId: (selectedProposalId) => set({ selectedProposalId }),
 
-			setLastLedgerPath: (lastLedgerPath) => set({ lastLedgerPath }),
+			setLastLedgerPath: (lastLedgerPath, orgId = null) =>
+				set({ lastLedgerPath, lastLedgerPathOrgId: orgId }),
 
 			setToolActive: (id, active, toolName) =>
 				set((state) => {
@@ -274,6 +277,7 @@ export const useChatStore = create<ChatStore>()(
 					streamVerifications: {},
 					selectedProposalId: null,
 					lastLedgerPath: "/home",
+					lastLedgerPathOrgId: null,
 					toolActiveIds: [],
 					activeTools: {},
 					errors: {},

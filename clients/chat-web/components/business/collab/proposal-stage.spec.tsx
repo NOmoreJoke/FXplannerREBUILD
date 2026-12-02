@@ -419,4 +419,109 @@ describe("ProposalStage（B1 队列条件显示与全 11 态验证）", () => {
 			screen.getByTestId("proposal-signal-redirect").getAttribute("href"),
 		).toBe("/plans");
 	});
+
+	it("上限退出阈值优先读取 streamStageSignal.meta.limit，且金额按币种精度格式化（JPY 整数 / USD 两位小数）", () => {
+		const { rerender } = render(
+			<ProposalStage
+				proposals={[
+					buildProposal({
+						id: "p-jpy",
+						inputPayload: {
+							name: "东京旅费",
+							targetCurrency: "JPY",
+							targetAmount: "150000",
+							allocatedAmount: "10000",
+							expectUseDate: "2027-08-01T00:00:00.000Z",
+							prepLeadDays: 3,
+							pacePreference: "balanced",
+						} as unknown as Record<string, never>,
+						previewSnapshot: {
+							kind: "PLAN_CREATE",
+							name: "东京旅费",
+							targetCurrency: "JPY",
+							targetAmount: "150000.0000",
+							allocatedAmount: "10000.0000",
+							expectUseDate: "2027-08-01T00:00:00.000Z",
+							latestPrepDate: "2027-07-28T00:00:00.000Z",
+							installments: [
+								{
+									seq: 1,
+									scheduledAt: "2027-05-01T00:00:00.000Z",
+									amount: "140000.0000",
+								},
+							],
+							caps: {
+								allocatableBalance: "20000.0000",
+								maxAllocatable: "20000.0000",
+							},
+						} as unknown as Record<string, never>,
+					}),
+				]}
+				selectedProposalId="p-jpy"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={null}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+
+		const jpyCard = screen.getByTestId("proposal-card-active").textContent ?? "";
+		expect(jpyCard).toContain("150000 JPY");
+		expect(jpyCard).not.toContain("150000.0000");
+
+		// 活跃数为 2，meta.limit 为 2 时应进入 limit 态；随后活跃数降至 1（< meta.limit=2）应自动退出
+		rerender(
+			<ProposalStage
+				proposals={[
+					buildProposal({ id: "p1" }),
+					buildProposal({ id: "p2" }),
+				]}
+				selectedProposalId="p1"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={{
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "已达上限",
+					meta: { limit: 2 },
+				}}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+		expect(screen.getByTestId("proposal-stage-limit").textContent).toContain(
+			"已达 2 条上限",
+		);
+
+		rerender(
+			<ProposalStage
+				proposals={[buildProposal({ id: "p1" })]}
+				selectedProposalId="p1"
+				onSelectProposal={vi.fn()}
+				anyStreaming={false}
+				streamSteps={[]}
+				streamProposal={null}
+				streamStageSignal={{
+					state: "limit",
+					code: "PROPOSAL_ACTIVE_LIMIT_EXCEEDED",
+					message: "已达上限",
+					meta: { limit: 2 },
+				}}
+				streamError={null}
+				orgToolsEnabled={true}
+				activeLimit={20}
+			/>,
+		);
+		expect(screen.queryByTestId("proposal-stage-limit")).toBeNull();
+		const usdCard = screen.getByTestId("proposal-card-active").textContent ?? "";
+		expect(usdCard).toContain("10000.00 USD");
+		expect(usdCard).not.toContain("10000.0000");
+	});
 });

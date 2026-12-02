@@ -25,7 +25,11 @@ export function useTrackLedgerPath(pathname: string): void {
 	useEffect(() => {
 		if (prevOrgIdRef.current !== orgId) {
 			prevOrgIdRef.current = orgId;
-			setLastLedgerPath("/home");
+			setLastLedgerPath("/home", orgId);
+			return;
+		}
+		if (!orgId) {
+			setLastLedgerPath("/home", null);
 			return;
 		}
 		const safe = safeRedirectPath(pathname);
@@ -37,6 +41,6 @@ export function useTrackLedgerPath(pathname: string): void {
 		) {
 			return;
 		}
-		setLastLedgerPath(safe);
+		setLastLedgerPath(safe, orgId);
 	}, [orgId, pathname, setLastLedgerPath]);
 }
